@@ -576,14 +576,14 @@ fn okf_badge_html(json: Option<&str>) -> String {
                 reasons.push_str("<li>missing log.md</li>");
             }
             format!(
-                "<details style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">not an OKF bundle</summary>\
-                 <ul>{reasons}</ul>{detail}</details>"
+                "<details class=\"menu\" style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">not an OKF bundle</summary>\
+                 <div class=\"menu-body\"><ul>{reasons}</ul>{detail}</div></details>"
             )
         }
         Some(v) => format!(
-            "<details style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">OKF v{v} — {c}/{t} concepts</summary>\
-             <small style=\"display:block\">version {v} · {c}/{t} concepts · index.md: {idx} · log.md: {log}</small>\
-             {detail}</details>",
+            "<details class=\"menu\" style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">OKF v{v} — {c}/{t} concepts</summary>\
+             <div class=\"menu-body\"><small style=\"display:block\">version {v} · {c}/{t} concepts · index.md: {idx} · log.md: {log}</small>\
+             {detail}</div></details>",
             v = html_escape(v),
             c = stats.concepts,
             t = stats.total,
@@ -10654,24 +10654,31 @@ mod tests {
         // the pill, the text wrapped, and the 999px radius turned it into an
         // egg/circle. The summary must stay on one line and the details must
         // not shrink (inline styles — zero-new-CSS convention, cf. d564f0c).
+        // UAT follow-up: the panel opens as a popup (menu/menu-body pattern,
+        // like the account menu) instead of pushing the vault rows apart.
         let s = okf_stats(Some("0.2"), 4, 5);
         let html = okf_badge_html(Some(&serde_json::to_string(&s).unwrap()));
         assert!(
-            html.contains(r#"<details style="flex-shrink:0">"#),
+            html.contains(r#"<details class="menu" style="flex-shrink:0">"#),
             "{html}"
         );
         assert!(
             html.contains(r#"<summary class="menu-btn" style="white-space:nowrap">"#),
             "{html}"
         );
+        assert!(
+            html.contains(r#"<div class="menu-body">"#),
+            "panel content must live in the popup body: {html}"
+        );
         // Same for the not-a-bundle arm.
         let mut s2 = okf_stats(None, 0, 3);
         s2.has_index = false;
         let html2 = okf_badge_html(Some(&serde_json::to_string(&s2).unwrap()));
         assert!(
-            html2.contains(r#"<details style="flex-shrink:0">"#),
+            html2.contains(r#"<details class="menu" style="flex-shrink:0">"#),
             "{html2}"
         );
+        assert!(html2.contains(r#"<div class="menu-body">"#), "{html2}");
     }
 
     #[test]
