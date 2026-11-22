@@ -576,12 +576,12 @@ fn okf_badge_html(json: Option<&str>) -> String {
                 reasons.push_str("<li>missing log.md</li>");
             }
             format!(
-                "<details><summary class=\"menu-btn\">not an OKF bundle</summary>\
+                "<details style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">not an OKF bundle</summary>\
                  <ul>{reasons}</ul>{detail}</details>"
             )
         }
         Some(v) => format!(
-            "<details><summary class=\"menu-btn\">OKF v{v} — {c}/{t} concepts</summary>\
+            "<details style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">OKF v{v} — {c}/{t} concepts</summary>\
              <small>version {v} · {c}/{t} concepts · index.md: {idx} · log.md: {log}</small>\
              {detail}</details>",
             v = html_escape(v),
@@ -667,7 +667,7 @@ fn vault_row(a: &AccessibleVault, can_share: bool, okf_badge: &str) -> String {
         }
     }
     format!(
-        r#"<li><a class="vault-name" href="/vault/{s}/">{n}</a>{t}{b}<span class="vault-actions">{acts}</span></li>"#,
+        r#"<li style="flex-wrap:wrap"><a class="vault-name" href="/vault/{s}/">{n}</a>{t}{b}<span class="vault-actions">{acts}</span></li>"#,
         s = slug,
         n = name,
         t = tag,
@@ -10582,7 +10582,10 @@ mod tests {
         let json = serde_json::to_string(&okf_stats(Some("0.2"), 42, 45)).unwrap();
         let html = okf_badge_html(Some(&json));
         assert!(html.contains("OKF v0.2 — 42/45 concepts"), "{html}");
-        assert!(html.contains(r#"<summary class="menu-btn">"#), "{html}");
+        assert!(
+            html.contains(r#"<summary class="menu-btn" style="white-space:nowrap">"#),
+            "{html}"
+        );
         assert!(html.contains("<details"), "{html}");
     }
 
@@ -10591,7 +10594,10 @@ mod tests {
         let json = serde_json::to_string(&okf_stats(None, 0, 3)).unwrap();
         let html = okf_badge_html(Some(&json));
         assert!(html.contains("not an OKF bundle"), "{html}");
-        assert!(html.contains(r#"<summary class="menu-btn">"#), "{html}");
+        assert!(
+            html.contains(r#"<summary class="menu-btn" style="white-space:nowrap">"#),
+            "{html}"
+        );
     }
 
     #[test]
@@ -10627,7 +10633,10 @@ mod tests {
         let html = okf_badge_html(Some(&serde_json::to_string(&s).unwrap()));
         assert!(html.contains("missing index.md"), "{html}");
         assert!(html.contains("no concepts (0/3)"), "{html}");
-        assert!(html.contains("<summary class=\"menu-btn\">"), "{html}");
+        assert!(
+            html.contains("<summary class=\"menu-btn\" style=\"white-space:nowrap\">"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -10637,6 +10646,32 @@ mod tests {
         let html = okf_badge_html(Some(old));
         assert!(html.contains("OKF v0.2 — 4/4 concepts"), "{html}");
         assert!(html.contains("<details"), "{html}");
+    }
+
+    #[test]
+    fn okf_badge_pill_stays_on_one_line() {
+        // Phase 21 UAT ("pb de look"): in narrow rows the flex row squeezed
+        // the pill, the text wrapped, and the 999px radius turned it into an
+        // egg/circle. The summary must stay on one line and the details must
+        // not shrink (inline styles — zero-new-CSS convention, cf. d564f0c).
+        let s = okf_stats(Some("0.2"), 4, 5);
+        let html = okf_badge_html(Some(&serde_json::to_string(&s).unwrap()));
+        assert!(
+            html.contains(r#"<details style="flex-shrink:0">"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<summary class="menu-btn" style="white-space:nowrap">"#),
+            "{html}"
+        );
+        // Same for the not-a-bundle arm.
+        let mut s2 = okf_stats(None, 0, 3);
+        s2.has_index = false;
+        let html2 = okf_badge_html(Some(&serde_json::to_string(&s2).unwrap()));
+        assert!(
+            html2.contains(r#"<details style="flex-shrink:0">"#),
+            "{html2}"
+        );
     }
 
     #[test]
