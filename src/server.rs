@@ -544,11 +544,11 @@ fn okf_badge_html(json: Option<&str>) -> String {
     // Shared tail (D-04): scan date + capped non-conformant file list.
     // Every path passes html_escape (T-21-01: stored-XSS gate).
     let mut detail = format!(
-        "<small>scanned {}</small>",
+        "<small style=\"display:block\">scanned {}</small>",
         epoch_secs_to_utc_date(stats.scanned_at)
     );
     if !stats.non_conformant.is_empty() {
-        detail.push_str("<small>non-conformant files</small><ul>");
+        detail.push_str("<small style=\"display:block\">non-conformant files</small><ul>");
         for p in &stats.non_conformant {
             detail.push_str(&format!("<li>{}</li>", html_escape(p)));
         }
@@ -582,7 +582,7 @@ fn okf_badge_html(json: Option<&str>) -> String {
         }
         Some(v) => format!(
             "<details style=\"flex-shrink:0\"><summary class=\"menu-btn\" style=\"white-space:nowrap\">OKF v{v} — {c}/{t} concepts</summary>\
-             <small>version {v} · {c}/{t} concepts · index.md: {idx} · log.md: {log}</small>\
+             <small style=\"display:block\">version {v} · {c}/{t} concepts · index.md: {idx} · log.md: {log}</small>\
              {detail}</details>",
             v = html_escape(v),
             c = stats.concepts,
@@ -10671,6 +10671,20 @@ mod tests {
         assert!(
             html2.contains(r#"<details style="flex-shrink:0">"#),
             "{html2}"
+        );
+    }
+
+    #[test]
+    fn okf_badge_detail_lines_stack_instead_of_running_together() {
+        // Phase 21 UAT: the inline <small> metadata ran together in the
+        // expanded panel ("...log.md: presentscanned 2026-11-22non-...").
+        // Each line must be its own block.
+        let s = okf_stats(Some("0.2"), 4, 5);
+        let html = okf_badge_html(Some(&serde_json::to_string(&s).unwrap()));
+        assert!(html.contains(r#"<small style="display:block">"#), "{html}");
+        assert!(
+            !html.contains("<small>"),
+            "no bare inline <small> may remain in the panel: {html}"
         );
     }
 
