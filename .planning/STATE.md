@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.6
 milestone_name: Offline Reading & Polish
 status: ready_to_plan
-stopped_at: Phase 21 complete (3/3) — ready to discuss Phase 22
-last_updated: 2026-11-22T09:49:42.808Z
-last_activity: 2026-11-22 -- Phase 21 complete (3/3 plans, verification passed, live UAT 3/3)
+stopped_at: Phase 22 discussed — CONTEXT.md written, ready to plan Phase 22
+last_updated: 2026-12-14T08:03:00.000Z
+last_activity: 2026-12-14 -- Phase 21 UAT 4/4 closed + pushed (167d1df); Phase 22 discuss complete (CONTEXT.md + DISCUSSION-LOG written)
 progress:
   total_phases: 5
   completed_phases: 1
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-10-25)
 ## Current Position
 
 Phase: 22
-Plan: Not started
+Plan: Not started (discuss complete — CONTEXT.md written)
 Status: Ready to plan
-Last activity: 2026-11-22
+Last activity: 2026-12-14
 
 ## Performance Metrics
 
@@ -49,7 +49,7 @@ Last activity: 2026-11-22
 | 18. okf-bundle-support | — | Complete (v1.3) |
 | 19. statistics-observability | — | Complete (v1.4, 2026-11-18) |
 | 20. okf-ecosystem-quick-wins | 6/6 | Complete (2026-11-20) — validators 0/0 + badge + viz.html in export; 611 tests green; review 5 findings fixed; verifier 5/5 |
-| 21. ui-polish | 3/3 | Complete (2026-11-22) — interactive OKF badge + Looks picker + Vault Edit realign; 623 tests green; review HIGH fixed (mdbook-theme double-fire); live browser UAT 3/3 |
+| 21. ui-polish | 3/3 | Complete (2026-11-22) — interactive OKF badge + Looks picker + Vault Edit realign; 623 tests green; review HIGH fixed (mdbook-theme double-fire); live browser UAT 4/4 (167d1df) |
 
 ## Quick Tasks Completed
 
@@ -97,8 +97,8 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-11-22
-Stopped at: Phase 21 complete — ready to discuss Phase 22 (vault-ops)
+Last session: 2026-12-14
+Stopped at: Phase 22 discussed (CONTEXT.md + DISCUSSION-LOG written) — ready to plan Phase 22 (vault-ops)
 Resume file: —
 
 ## Useful links
