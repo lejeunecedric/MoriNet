@@ -2506,6 +2506,57 @@ async fn is_locked(state: &SharedState, email: &str) -> bool {
         .any(|locked| locked.eq_ignore_ascii_case(email))
 }
 
+/// Phase 22 (D-03): normalize the Edit form's auto-refresh (value, unit)
+/// pair into seconds — the scheduler's single source of truth. Empty or 0
+/// value = disabled (`Ok(None)`); everything else is validated
+/// REJECT-NEVER-COERCE (THEMES precedent in `vault_edit_submit`): a
+/// non-numeric or negative value, an unknown unit, or an i64 overflow
+/// returns `Err` with an owner-facing message and nothing is persisted.
+fn normalize_auto_refresh(value: &str, unit: &str) -> Result<Option<i64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None); // empty = disabled (D-03)
+    }
+    let n: i64 = value
+        .parse()
+        .map_err(|_| "auto-refresh value must be a whole number".to_string())?;
+    if n == 0 {
+        return Ok(None); // 0 = disabled (D-03)
+    }
+    if n < 0 {
+        return Err("auto-refresh value must not be negative".to_string());
+    }
+    let mult: i64 = match unit.trim() {
+        "minutes" => 60,
+        "hours" => 3600,
+        "days" => 86400,
+        "weeks" => 604800,
+        _ => return Err("unknown auto-refresh unit".to_string()),
+    };
+    n.checked_mul(mult)
+        .map(Some)
+        .ok_or_else(|| "auto-refresh value too large".to_string())
+}
+
+/// Phase 22 (D-03): de-normalize stored seconds into (value, unit) for the
+/// Edit-form prefill — the LARGEST unit that divides evenly (weeks → days →
+/// hours → minutes), else minutes. The minutes fallback covers hand-edited
+/// values that are not multiples of 60 with ≤ 1 step of drift (90 s renders
+/// as "1 minute"); the stored value is only rewritten when the owner submits.
+fn denormalize_auto_refresh(secs: i64) -> (String, String) {
+    for (mult, unit) in [
+        (604800i64, "weeks"),
+        (86400, "days"),
+        (3600, "hours"),
+        (60, "minutes"),
+    ] {
+        if secs >= mult && secs % mult == 0 {
+            return ((secs / mult).to_string(), unit.to_string());
+        }
+    }
+    ((secs / 60).max(1).to_string(), "minutes".to_string())
+}
+
 /// `POST /vault/{slug}/edit` fields. `allow_reshare` follows HTML checkbox
 /// semantics: present (any value) = on, absent = off.
 #[derive(Debug, Deserialize)]
@@ -2522,6 +2573,16 @@ struct EditForm {
     /// server-side whitelist in `vault_edit_submit` — reject, never coerce.
     #[serde(default)]
     theme: String,
+    /// Phase 22 (D-03): auto-refresh schedule — number input + unit select
+    /// (minutes/hours/days/weeks). Rendered only for source-backed vaults;
+    /// for a source-less vault the controls are absent, both fields deserialize
+    /// to `""`, and `normalize_auto_refresh` returns `Ok(None)` = disabled —
+    /// a harmless no-op for this setting. Validated reject-never-coerce, like
+    /// `theme`.
+    #[serde(default)]
+    auto_refresh_value: String,
+    #[serde(default)]
+    auto_refresh_unit: String,
 }
 
 /// `GET /vault/{slug}/edit` — owner-only settings form (REQ-VLT-009).
@@ -2573,6 +2634,49 @@ async fn vault_edit_page(
     } else {
         String::new()
     };
+    // Phase 22 (D-03/D-02): auto-refresh controls — gated to source-backed
+    // vaults (the scheduler skips source-less vaults, 22-02 D-03, so the
+    // schedule would be meaningless there). Store reads are best-effort:
+    // a hiccup degrades to "never", never breaks the form.
+    let ar_field = if source.is_empty() {
+        String::new()
+    } else {
+        let ar_secs = state.store.auto_refresh_secs(&slug).await.ok().flatten();
+        let ar_last = state.store.last_auto_refresh(&slug).await.ok().flatten();
+        let ar_err = state
+            .store
+            .last_auto_refresh_error(&slug)
+            .await
+            .ok()
+            .flatten();
+        // D-03: NULL/0 (or a negative, hand-edited value) = disabled →
+        // empty value box, minutes as the default unit.
+        let (ar_val, ar_unit) = match ar_secs {
+            Some(s) if s > 0 => denormalize_auto_refresh(s),
+            _ => (String::new(), "minutes".to_string()),
+        };
+        let sel = |u: &str| if ar_unit == u { " selected" } else { "" };
+        // D-02: owner-visible status line — every interpolated value
+        // escaped (T-22-12). The stored value itself is never rewritten
+        // until the owner submits.
+        let status = match ar_last {
+            Some(ts) => format!("Last auto-refresh: {}", html_escape(&ts)),
+            None => "Last auto-refresh: never".to_string(),
+        };
+        let status = match ar_err {
+            Some(msg) => format!("{status} — last error: {}", html_escape(&msg)),
+            None => status,
+        };
+        format!(
+            r#"<div class="field field-wide"><label for="ev-ar-value">Auto-refresh <small>(empty or 0 = off)</small></label><input id="ev-ar-value" type="number" name="auto_refresh_value" min="0" step="1" value="{v}"><select id="ev-ar-unit" name="auto_refresh_unit"><option value="minutes"{m}>minutes</option><option value="hours"{h}>hours</option><option value="days"{d}>days</option><option value="weeks"{w}>weeks</option></select><p><small>{status}</small></p></div>"#,
+            v = html_escape(&ar_val),
+            m = sel("minutes"),
+            h = sel("hours"),
+            d = sel("days"),
+            w = sel("weeks"),
+            status = status,
+        )
+    };
     let body = format!(
         r#"<section class="panel">
 <h2>Edit vault</h2>
@@ -2580,7 +2684,7 @@ async fn vault_edit_page(
   <div class="field"><label for="ev-name">Name</label><input id="ev-name" type="text" name="name" value="{n}" required></div>
   <div class="field field-wide"><label for="ev-url">Source URL <small>(next Refresh pulls this repo)</small></label><input id="ev-url" type="url" name="url" value="{u}" placeholder="https://github.com/owner/repo"></div>
   <div class="field"><label><input id="ev-reshare" type="checkbox" name="allow_reshare"{c}> Allow sharees to re-share this vault</label></div>
-  <div class="field"><label><input id="ev-keep" type="checkbox" name="keep_page_numbers"{k}> Keep chapter page numbers</label></div>{tf}
+  <div class="field"><label><input id="ev-keep" type="checkbox" name="keep_page_numbers"{k}> Keep chapter page numbers</label></div>{tf}{ar}
   <button type="submit">Save</button>
 </form>
 </section>
@@ -2591,6 +2695,7 @@ async fn vault_edit_page(
         c = if reshare { " checked" } else { "" },
         k = if keep { " checked" } else { "" },
         tf = theme_field,
+        ar = ar_field,
     );
     nav_page(&state, &claims, "Edit vault", &body).await
 }
@@ -2615,6 +2720,13 @@ async fn vault_edit_submit(
     if !THEMES.contains(&p.theme.as_str()) {
         return error_page(&format!("unknown theme \"{}\"", p.theme));
     }
+    // Phase 22 (D-03): auto-refresh value × unit → seconds, validated
+    // REJECT-NEVER-COERCE like the theme whitelist above. Runs BEFORE any
+    // setter, so an Err persists nothing — the stored schedule survives.
+    let ar_secs = match normalize_auto_refresh(&p.auto_refresh_value, &p.auto_refresh_unit) {
+        Ok(secs) => secs,
+        Err(msg) => return error_page(&msg),
+    };
     let name = p.name.trim();
     if name.is_empty() {
         return error_page("the name is required");
@@ -2645,6 +2757,13 @@ async fn vault_edit_submit(
     }
     if let Err(e) = state.store.set_theme(&slug, &p.theme).await {
         return error_page(&format!("could not update the theme: {e}"));
+    }
+    // Phase 22 (D-03): persist the schedule — Some(secs) enables, None
+    // disables (NULL). A source-less vault never renders the controls, so
+    // its submit carries the serde-default "" fields → Ok(None) → NULL:
+    // a harmless no-op for this setting.
+    if let Err(e) = state.store.set_auto_refresh_secs(&slug, ar_secs).await {
+        return error_page(&format!("could not update the auto-refresh setting: {e}"));
     }
     Redirect::to("/").into_response()
 }
@@ -5109,6 +5228,411 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         // REJECT, not coerce: the stored theme is untouched.
         assert_eq!(state.store.theme("mine").await.unwrap(), "coal");
+    }
+
+    // ---------- Phase 22 / PLAN 22-03: auto-refresh Edit controls ----------
+    //
+    // D-03: value box + unit selector (minutes/hours/days/weeks) on the Edit
+    // form, normalized value×unit → auto_refresh_secs on submit, de-normalized
+    // on render (largest unit that divides evenly, else minutes), empty/0 =
+    // disabled. Controls render only for source-backed vaults. Validation is
+    // REJECT-NEVER-COERCE (THEMES precedent at :2625).
+
+    #[test]
+    fn normalize_auto_refresh_valid() {
+        // The plan's table: value × unit → seconds, both sides trimmed.
+        assert_eq!(normalize_auto_refresh("30", "minutes").unwrap(), Some(1800));
+        assert_eq!(normalize_auto_refresh("1", "hours").unwrap(), Some(3600));
+        assert_eq!(normalize_auto_refresh("2", "days").unwrap(), Some(172800));
+        assert_eq!(normalize_auto_refresh("1", "weeks").unwrap(), Some(604800));
+        assert_eq!(
+            normalize_auto_refresh(" 15 ", " minutes ").unwrap(),
+            Some(900)
+        );
+    }
+
+    #[test]
+    fn normalize_auto_refresh_empty_and_zero_disable() {
+        // D-03: empty or 0 = disabled — the unit is never looked at.
+        assert_eq!(normalize_auto_refresh("", "").unwrap(), None);
+        assert_eq!(normalize_auto_refresh("0", "minutes").unwrap(), None);
+        assert_eq!(normalize_auto_refresh("   ", "hours").unwrap(), None);
+    }
+
+    #[test]
+    fn normalize_auto_refresh_rejects_bad_input() {
+        // Reject, never coerce — exact owner-facing messages.
+        assert_eq!(
+            normalize_auto_refresh("abc", "minutes").unwrap_err(),
+            "auto-refresh value must be a whole number"
+        );
+        assert_eq!(
+            normalize_auto_refresh("-5", "minutes").unwrap_err(),
+            "auto-refresh value must not be negative"
+        );
+        assert_eq!(
+            normalize_auto_refresh("1", "fortnights").unwrap_err(),
+            "unknown auto-refresh unit"
+        );
+        // Empty unit with a non-empty value is rejected, not defaulted.
+        assert_eq!(
+            normalize_auto_refresh("1", "").unwrap_err(),
+            "unknown auto-refresh unit"
+        );
+        // T-22-13 overflow: 1.6e13 weeks × 604800 = 9.68e18 > i64::MAX.
+        // NOTE: the plan's example ("999999999999", "weeks" = 6.05e17) does
+        // NOT overflow i64 — a value that actually overflows is used here
+        // (documented in 22-03-SUMMARY.md).
+        assert_eq!(
+            normalize_auto_refresh("16000000000000", "weeks").unwrap_err(),
+            "auto-refresh value too large"
+        );
+    }
+
+    #[test]
+    fn denormalize_auto_refresh_largest_even_divisor() {
+        // The plan's table: largest unit that divides evenly, else minutes.
+        assert_eq!(
+            denormalize_auto_refresh(3600),
+            ("1".to_string(), "hours".to_string())
+        );
+        assert_eq!(
+            denormalize_auto_refresh(604800),
+            ("1".to_string(), "weeks".to_string())
+        );
+        assert_eq!(
+            denormalize_auto_refresh(1209600),
+            ("2".to_string(), "weeks".to_string())
+        );
+        assert_eq!(
+            denormalize_auto_refresh(5400),
+            ("90".to_string(), "minutes".to_string())
+        );
+        // Drift case: 90 s is not a multiple of 60 → minutes fallback, ≤1 step.
+        assert_eq!(
+            denormalize_auto_refresh(90),
+            ("1".to_string(), "minutes".to_string())
+        );
+    }
+
+    #[test]
+    fn auto_refresh_roundtrip_property() {
+        // For every legal (v, unit) with v in 1..=50: the rendered pair
+        // re-normalizes to the SAME seconds — the render→submit cycle is
+        // stable. The pair is NOT always (v, unit) verbatim: D-03's
+        // largest-unit rule canonicalizes 24 hours → 1 day, 7 days → 1 week
+        // etc. (the plan's literal pair-equality claim fails for those 9 of
+        // 200 combinations; seconds-equality is the true invariant — see
+        // 22-03-SUMMARY.md).
+        let units = [
+            ("minutes", 60i64),
+            ("hours", 3600),
+            ("days", 86400),
+            ("weeks", 604800),
+        ];
+        for (unit, mult) in units {
+            for v in 1..=50i64 {
+                let secs = normalize_auto_refresh(&v.to_string(), unit)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(secs, v * mult, "{v} {unit}");
+                let (dv, du) = denormalize_auto_refresh(secs);
+                assert_eq!(
+                    normalize_auto_refresh(&dv, &du).unwrap(),
+                    Some(secs),
+                    "seconds drift for {v} {unit} → {dv} {du}"
+                );
+            }
+        }
+        // Exact-pair round-trip wherever the submitted unit IS canonical.
+        for v in 1..=50i64 {
+            assert_eq!(
+                denormalize_auto_refresh(v * 60),
+                (v.to_string(), "minutes".to_string())
+            );
+        }
+        for v in 1..=23i64 {
+            assert_eq!(
+                denormalize_auto_refresh(v * 3600),
+                (v.to_string(), "hours".to_string())
+            );
+        }
+        for v in 1..=6i64 {
+            assert_eq!(
+                denormalize_auto_refresh(v * 86400),
+                (v.to_string(), "days".to_string())
+            );
+        }
+        for v in 1..=50i64 {
+            assert_eq!(
+                denormalize_auto_refresh(v * 604800),
+                (v.to_string(), "weeks".to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_submit_auto_refresh_persists() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        // Source-backed so the schedule is meaningful (D-03 gate).
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(
+            app,
+            "POST",
+            "/vault/mine/edit",
+            form_headers(&cookie),
+            Some(Body::from(
+                "name=My+Book&url=&auto_refresh_value=15&auto_refresh_unit=minutes",
+            )),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            state.store.auto_refresh_secs("mine").await.unwrap(),
+            Some(900),
+            "15 minutes persisted as 900 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_submit_auto_refresh_empty_disables() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        // Pre-set a schedule so the empty submit must CLEAR it (D-03:
+        // empty/0 = disabled) rather than merely stay at the fixture's NULL.
+        state
+            .store
+            .set_auto_refresh_secs("mine", Some(1800))
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(
+            app,
+            "POST",
+            "/vault/mine/edit",
+            form_headers(&cookie),
+            Some(Body::from(
+                "name=My+Book&url=&auto_refresh_value=&auto_refresh_unit=minutes",
+            )),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            state.store.auto_refresh_secs("mine").await.unwrap(),
+            None,
+            "empty value disables (D-03)"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_submit_auto_refresh_rejects_bad_unit() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        state
+            .store
+            .set_auto_refresh_secs("mine", Some(1800))
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(
+            app,
+            "POST",
+            "/vault/mine/edit",
+            form_headers(&cookie),
+            Some(Body::from(
+                "name=Renamed&url=&auto_refresh_value=1&auto_refresh_unit=fortnights",
+            )),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(res).await;
+        assert!(
+            body.contains("unknown auto-refresh unit"),
+            "owner-facing error: {body}"
+        );
+        // REJECT, not coerce: the previously stored schedule survives, and
+        // NOTHING else was persisted either (validation runs before the
+        // rename — the name is still the fixture's).
+        assert_eq!(
+            state.store.auto_refresh_secs("mine").await.unwrap(),
+            Some(1800)
+        );
+        assert_eq!(
+            state.store.vault_name("mine").await.unwrap().as_deref(),
+            Some("My Book")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_page_shows_auto_refresh_controls() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/mine/edit", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            body.contains("name=\"auto_refresh_value\""),
+            "value box: {body}"
+        );
+        assert!(
+            body.contains("name=\"auto_refresh_unit\""),
+            "unit select: {body}"
+        );
+        for u in ["minutes", "hours", "days", "weeks"] {
+            assert!(
+                body.contains(&format!("value=\"{u}\"")),
+                "unit option {u}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_page_prefills_auto_refresh() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        // 7200 s de-normalizes to (2, hours) — the largest even divisor.
+        state
+            .store
+            .set_auto_refresh_secs("mine", Some(7200))
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/mine/edit", cookie_hdr(&cookie), None).await;
+        let body = body_text(res).await;
+        assert!(
+            body.contains("name=\"auto_refresh_value\" min=\"0\" step=\"1\" value=\"2\""),
+            "prefilled value box: {body}"
+        );
+        assert!(
+            body.contains("<option value=\"hours\" selected>"),
+            "hours option selected: {body}"
+        );
+        assert!(
+            !body.contains("<option value=\"minutes\" selected>"),
+            "minutes must not be selected: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_page_hides_auto_refresh_without_source() {
+        // D-03 gate: an uploaded/local vault (no source_url) sees NO controls.
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/mine/edit", cookie_hdr(&cookie), None).await;
+        let body = body_text(res).await;
+        assert!(
+            !body.contains("auto_refresh_value"),
+            "controls must not render for a source-less vault: {body}"
+        );
+        assert!(
+            !body.contains("Last auto-refresh"),
+            "the status line is gated with the controls: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_page_status_line_never() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/mine/edit", cookie_hdr(&cookie), None).await;
+        let body = body_text(res).await;
+        assert!(
+            body.contains("Last auto-refresh: never"),
+            "fresh source-backed vault shows 'never': {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_page_status_line_escapes_error() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        state
+            .store
+            .set_auto_refresh_error("mine", "<script>alert(1)</script>")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/mine/edit", cookie_hdr(&cookie), None).await;
+        let body = body_text(res).await;
+        // T-22-12: the stored error renders escaped …
+        assert!(
+            body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "escaped error message: {body}"
+        );
+        // … and the RAW payload never appears. Scoped to the payload, not to
+        // every `<script>`: the nav shell legitimately ships MENU_JS (the
+        // repo's precedent, stats_wiki_changes_escapes_paths, asserts the
+        // same way).
+        assert!(
+            !body.contains("<script>alert"),
+            "raw script payload leaked: {body}"
+        );
+        assert!(
+            body.contains("last error:"),
+            "error suffix rendered: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_page_status_line_shows_timestamp() {
+        let (app, state) = test_router().await;
+        seed_edit_fixture(&state).await;
+        state
+            .store
+            .set_vault_source("mine", "https://github.com/o/r")
+            .await
+            .unwrap();
+        state.store.mark_auto_refresh_ok("mine").await.unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/mine/edit", cookie_hdr(&cookie), None).await;
+        let body = body_text(res).await;
+        assert!(
+            body.contains("Last auto-refresh: 20"),
+            "a successful run stamps a timestamp (D-02): {body}"
+        );
+        assert!(
+            !body.contains("Last auto-refresh: never"),
+            "a stamp is not 'never': {body}"
+        );
     }
 
     #[tokio::test]
