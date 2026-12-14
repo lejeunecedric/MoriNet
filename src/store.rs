@@ -11,6 +11,12 @@ use sqlx::SqlitePool;
 #[cfg(test)]
 pub const TEST_BCRYPT_COST: u32 = 4;
 
+/// Phase 22 (T-22-03): cap on the *length* (in chars) of a recorded
+/// auto-refresh error message, mirroring `MAX_MISS_PATH_CHARS` (src/okf.rs) —
+/// a repeatedly failing vault cannot bloat `last_auto_refresh_error` without
+/// bound. Truncation is char-safe (`chars().take`, never byte slicing).
+pub const MAX_AUTO_REFRESH_ERROR_CHARS: usize = 500;
+
 #[derive(Debug, Clone)]
 pub struct Vault {
     pub id: i64,
@@ -987,6 +993,120 @@ impl Store {
     pub async fn vault_okf(&self, slug: &str) -> anyhow::Result<Option<String>> {
         let row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT okf_json FROM vaults WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(v,)| v))
+    }
+
+    // ─── Phase 22 / PLAN 22-01: vault-ops storage (OPS-01, OPS-02) ─────────
+
+    /// Per-vault auto-refresh interval in seconds (D-02). NULL or 0 =
+    /// disabled — the scheduler only refreshes vaults with secs > 0.
+    pub async fn set_auto_refresh_secs(&self, slug: &str, secs: Option<i64>) -> anyhow::Result<()> {
+        sqlx::query("UPDATE vaults SET auto_refresh_secs = ? WHERE slug = ?")
+            .bind(secs)
+            .bind(slug)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The configured auto-refresh interval in seconds (None = never set).
+    pub async fn auto_refresh_secs(&self, slug: &str) -> anyhow::Result<Option<i64>> {
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT auto_refresh_secs FROM vaults WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(v,)| v))
+    }
+
+    /// Stamp a successful auto-refresh with the server clock (same convention
+    /// as `seed_vault`) and clear the previous error in the same UPDATE
+    /// (D-02/D-06): a success never leaves a stale error behind.
+    pub async fn mark_auto_refresh_ok(&self, slug: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE vaults
+             SET last_auto_refresh = datetime('now'),
+                 last_auto_refresh_error = NULL
+             WHERE slug = ?",
+        )
+        .bind(slug)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record the last auto-refresh failure message (D-06), clipped to
+    /// [`MAX_AUTO_REFRESH_ERROR_CHARS`] at a char boundary (T-22-03, mirrors
+    /// `clip_miss_path` in src/okf.rs). Never advances `last_auto_refresh` —
+    /// a failed run retries on the next tick.
+    pub async fn set_auto_refresh_error(&self, slug: &str, msg: &str) -> anyhow::Result<()> {
+        let clipped: String = msg.chars().take(MAX_AUTO_REFRESH_ERROR_CHARS).collect();
+        sqlx::query("UPDATE vaults SET last_auto_refresh_error = ? WHERE slug = ?")
+            .bind(clipped)
+            .bind(slug)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The last successful auto-refresh timestamp (None = never succeeded).
+    pub async fn last_auto_refresh(&self, slug: &str) -> anyhow::Result<Option<String>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT last_auto_refresh FROM vaults WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(t,)| t))
+    }
+
+    /// The last auto-refresh failure message (None = no pending failure;
+    /// cleared by `mark_auto_refresh_ok`, D-06).
+    pub async fn last_auto_refresh_error(&self, slug: &str) -> anyhow::Result<Option<String>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT last_auto_refresh_error FROM vaults WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(t,)| t))
+    }
+
+    /// Vaults whose auto-refresh is due right now (D-04): opted in
+    /// (secs > 0) AND (never ran OR the interval elapsed since
+    /// `last_auto_refresh`). Both timestamp sides are SQLite-generated
+    /// 'YYYY-MM-DD HH:MM:SS' UTC strings, so the text comparison is
+    /// chronological.
+    pub async fn auto_refresh_due_slugs(&self) -> anyhow::Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT slug FROM vaults
+             WHERE auto_refresh_secs IS NOT NULL AND auto_refresh_secs > 0
+               AND (last_auto_refresh IS NULL
+                    OR last_auto_refresh <= datetime('now', '-' || auto_refresh_secs || ' seconds'))
+             ORDER BY slug",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(s,)| s).collect())
+    }
+
+    /// Remember the latest dead-links scan (set at refresh; best-effort).
+    /// Opaque JSON text — serde validates at the read sites, never here (D-10).
+    pub async fn set_vault_dead_links(&self, slug: &str, json: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE vaults SET dead_links_json = ? WHERE slug = ?")
+            .bind(json)
+            .bind(slug)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The stored dead-links JSON (None = never scanned; unknown slug
+    /// collapses to the same None — same rule as `vault_okf`).
+    pub async fn vault_dead_links(&self, slug: &str) -> anyhow::Result<Option<String>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT dead_links_json FROM vaults WHERE slug = ?")
                 .bind(slug)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -4656,6 +4776,216 @@ mod okf_store_tests {
         assert_eq!(
             s.vault_okf("okfover").await.unwrap().as_deref(),
             Some(newer)
+        );
+    }
+}
+
+// ---------- Phase 22 / PLAN 22-01: vault-ops storage (OPS-01, OPS-02) ----------
+
+#[cfg(test)]
+mod vault_ops_tests {
+    use super::*;
+    use sqlx::Row;
+
+    async fn st() -> Store {
+        Store::connect_memory().await.expect("store")
+    }
+
+    /// Migration 0015 shape: four nullable `vaults` columns exist, additive
+    /// only (D-02 / D-10) — NULL means "never set / never scanned".
+    #[tokio::test]
+    async fn vault_ops_migration_adds_columns() {
+        let s = st().await;
+        let rows = sqlx::query("PRAGMA table_info(vaults)")
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+        for col in [
+            "auto_refresh_secs",
+            "last_auto_refresh",
+            "last_auto_refresh_error",
+            "dead_links_json",
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.get::<String, _>("name") == col)
+                .unwrap_or_else(|| panic!("vaults.{col} column must exist (migration 0015)"));
+            assert_eq!(
+                row.get::<i64, _>("notnull"),
+                0,
+                "vaults.{col} must be nullable (additive-only, T-22-01)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_refresh_secs_roundtrips() {
+        let s = st().await;
+        s.seed_vault("arrt", "Arrt", Path::new("/tmp/arrt/book"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.auto_refresh_secs("arrt").await.unwrap(),
+            None,
+            "default is disabled (D-02)"
+        );
+        s.set_auto_refresh_secs("arrt", Some(1800)).await.unwrap();
+        assert_eq!(s.auto_refresh_secs("arrt").await.unwrap(), Some(1800));
+        s.set_auto_refresh_secs("arrt", None).await.unwrap();
+        assert_eq!(
+            s.auto_refresh_secs("arrt").await.unwrap(),
+            None,
+            "None re-disables (D-02)"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_auto_refresh_ok_advances_and_clears_error() {
+        let s = st().await;
+        s.seed_vault("arok", "Arok", Path::new("/tmp/arok/book"))
+            .await
+            .unwrap();
+        // Seed a failure state + a back-dated last success via raw SQL.
+        sqlx::query(
+            "UPDATE vaults
+             SET last_auto_refresh = '2000-01-01 00:00:00',
+                 last_auto_refresh_error = 'boom'
+             WHERE slug = ?",
+        )
+        .bind("arok")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        s.mark_auto_refresh_ok("arok").await.unwrap();
+        let last = s
+            .last_auto_refresh("arok")
+            .await
+            .unwrap()
+            .expect("server clock stamps the success");
+        assert!(
+            last.as_str() > "2000-01-01 00:00:00",
+            "must advance past the back-date, got {last}"
+        );
+        assert_eq!(
+            s.last_auto_refresh_error("arok").await.unwrap(),
+            None,
+            "success clears the previous error (D-06)"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_auto_refresh_error_clips_to_500() {
+        let s = st().await;
+        s.seed_vault("arerr", "Arerr", Path::new("/tmp/arerr/book"))
+            .await
+            .unwrap();
+        // 5000 ASCII chars → at most 500 stored (T-22-03).
+        let long = "x".repeat(5000);
+        s.set_auto_refresh_error("arerr", &long).await.unwrap();
+        let got = s.last_auto_refresh_error("arerr").await.unwrap().unwrap();
+        assert_eq!(got.chars().count(), 500, "clipped to 500 chars");
+        // Multi-byte boundary: a byte-slice clip could split the codepoint.
+        let tricky = "a".repeat(499) + "é" + &"b".repeat(4500);
+        s.set_auto_refresh_error("arerr", &tricky).await.unwrap();
+        let got = s.last_auto_refresh_error("arerr").await.unwrap().unwrap();
+        assert_eq!(
+            got,
+            "a".repeat(499) + "é",
+            "clip is char-safe, never mid-codepoint"
+        );
+        // An error never advances last_auto_refresh (D-06): retries next tick.
+        assert_eq!(s.last_auto_refresh("arerr").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn auto_refresh_due_slugs_semantics() {
+        let s = st().await;
+        for (slug, path) in [
+            ("due-a", "/tmp/due-a/book"),
+            ("due-b", "/tmp/due-b/book"),
+            ("due-c", "/tmp/due-c/book"),
+            ("due-d", "/tmp/due-d/book"),
+            ("due-e", "/tmp/due-e/book"),
+        ] {
+            s.seed_vault(slug, slug, Path::new(path)).await.unwrap();
+        }
+        // A: opted in, never ran → due.
+        s.set_auto_refresh_secs("due-a", Some(60)).await.unwrap();
+        // B: opted in, ran just now → not due.
+        s.set_auto_refresh_secs("due-b", Some(60)).await.unwrap();
+        sqlx::query("UPDATE vaults SET last_auto_refresh = datetime('now') WHERE slug = ?")
+            .bind("due-b")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        // C: never opted in (NULL) → never due.
+        // D: opted out (0) → never due (D-02: enabled <=> secs > 0).
+        s.set_auto_refresh_secs("due-d", Some(0)).await.unwrap();
+        // E: opted in, last ran in 2000 → due.
+        s.set_auto_refresh_secs("due-e", Some(60)).await.unwrap();
+        sqlx::query("UPDATE vaults SET last_auto_refresh = '2000-01-01 00:00:00' WHERE slug = ?")
+            .bind("due-e")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            s.auto_refresh_due_slugs().await.unwrap(),
+            vec!["due-a".to_string(), "due-e".to_string()],
+            "exactly the opted-in, due slugs, ordered (D-04)"
+        );
+    }
+
+    /// dead_links_json mirrors the okf_json pattern exactly (D-10): opaque
+    /// TEXT blob, NULL = never scanned, round-trips verbatim.
+    #[tokio::test]
+    async fn vault_dead_links_roundtrips() {
+        let s = st().await;
+        s.seed_vault("dlrt", "Dlrt", Path::new("/tmp/dlrt/book"))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.vault_dead_links("dlrt").await.unwrap(),
+            None,
+            "default is never-scanned (D-10)"
+        );
+        let report = r#"{"scanned_at":1762400000,"total":1,"links":[{"target":"a/b","page":"p","kind":"missing"}]}"#;
+        s.set_vault_dead_links("dlrt", report).await.unwrap();
+        assert_eq!(
+            s.vault_dead_links("dlrt").await.unwrap().as_deref(),
+            Some(report),
+            "blob round-trips verbatim (serde validates at read sites, D-10)"
+        );
+    }
+
+    /// Additive-migration integrity (T-22-01): on one vault, okf_json,
+    /// dead_links_json and auto_refresh_secs coexist — writing one never
+    /// nulls the others, and pre-Phase-22 okf_json rows survive untouched.
+    #[tokio::test]
+    async fn vault_dead_links_columns_are_independent() {
+        let s = st().await;
+        s.seed_vault("indep", "Indep", Path::new("/tmp/indep/book"))
+            .await
+            .unwrap();
+        let okf = r#"{"version":"0.2","concepts":1,"total":1,"has_index":true,"has_log":false,"scanned_at":1762300000}"#;
+        let dead = r#"{"scanned_at":1762400000,"total":0,"links":[]}"#;
+        s.set_vault_okf("indep", okf).await.unwrap();
+        s.set_vault_dead_links("indep", dead).await.unwrap();
+        s.set_auto_refresh_secs("indep", Some(3600)).await.unwrap();
+        assert_eq!(s.vault_okf("indep").await.unwrap().as_deref(), Some(okf));
+        assert_eq!(
+            s.vault_dead_links("indep").await.unwrap().as_deref(),
+            Some(dead)
+        );
+        assert_eq!(s.auto_refresh_secs("indep").await.unwrap(), Some(3600));
+        // Overwrite one column only → the other two are untouched.
+        let dead2 = r#"{"scanned_at":1762500000,"total":2,"links":[]}"#;
+        s.set_vault_dead_links("indep", dead2).await.unwrap();
+        assert_eq!(s.vault_okf("indep").await.unwrap().as_deref(), Some(okf));
+        assert_eq!(s.auto_refresh_secs("indep").await.unwrap(), Some(3600));
+        assert_eq!(
+            s.vault_dead_links("indep").await.unwrap().as_deref(),
+            Some(dead2)
         );
     }
 }
