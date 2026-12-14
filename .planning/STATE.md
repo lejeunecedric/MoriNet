@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.6
 milestone_name: Offline Reading & Polish
 status: ready_to_plan
-stopped_at: Phase 22 discussed — CONTEXT.md written, ready to plan Phase 22
+stopped_at: Phase 22 planned (5 plans, plan-checker PASS_WITH_NOTES, warnings fixed b7e53b8) — ready to execute
 last_updated: 2026-12-14T08:03:00.000Z
-last_activity: 2026-12-14 -- Phase 21 UAT 4/4 closed + pushed (167d1df); Phase 22 discuss complete (CONTEXT.md + DISCUSSION-LOG written)
+last_activity: 2026-12-14 -- Phase 22 plan complete: 5 plans (waves 1→5 serial), plan-checker PASS, 5 warnings fixed (b7e53b8), VALIDATION.md not required; ready to execute
 progress:
   total_phases: 5
   completed_phases: 1
@@ -26,8 +26,8 @@ See: .planning/PROJECT.md (updated 2026-10-25)
 ## Current Position
 
 Phase: 22
-Plan: Not started (discuss complete — CONTEXT.md written)
-Status: Ready to plan
+Plan: 5 plans (waves 1→5 serial), plan-checker passed, warnings fixed
+Status: Ready to execute
 Last activity: 2026-12-14
 
 ## Performance Metrics
@@ -98,7 +98,7 @@ None yet.
 ## Session Continuity
 
 Last session: 2026-12-14
-Stopped at: Phase 22 discussed (CONTEXT.md + DISCUSSION-LOG written) — ready to plan Phase 22 (vault-ops)
+Stopped at: Phase 22 planned (5 plans, checker passed, warnings fixed b7e53b8) — ready to execute-phase
 Resume file: —
 
 ## Useful links
