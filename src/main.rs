@@ -265,6 +265,17 @@ async fn serve(config_path: PathBuf, vault: Option<PathBuf>) -> anyhow::Result<(
                             {
                                 eprintln!("okf-scan: scan failed for {slug}: {e}");
                             }
+                            // Phase 22 (D-09): keep the dead-links report fresh
+                            // even when per-vault auto-refresh is opted in (the
+                            // scheduler refreshes on its own cadence). Best-effort:
+                            // a scan failure is logged, never fatal, and the
+                            // previous report stays untouched.
+                            if let Err(e) =
+                                morinet::server::record_dead_links_scan(&bg_store, slug, &book_dir)
+                                    .await
+                            {
+                                eprintln!("dead-links: scan failed for {slug}: {e}");
+                            }
                         }
                         Err(e) => eprintln!("background sync '{}' failed: {e}", slug),
                     }

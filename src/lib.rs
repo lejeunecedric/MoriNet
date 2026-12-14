@@ -3,6 +3,7 @@
 pub mod api;
 pub mod browse;
 pub mod config;
+pub mod dead_links;
 pub mod docs_seed;
 pub mod email;
 pub mod init;

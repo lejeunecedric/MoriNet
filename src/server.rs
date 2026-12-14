@@ -3491,6 +3491,35 @@ pub async fn record_okf_scan(
         .await
 }
 
+/// Phase 22 (D-09): best-effort dead-links scan of the vault SOURCE dir —
+/// the EXACT structural mirror of [`record_okf_scan`]: `source_dir_of` →
+/// `is_dir` guard → scan → persist. The single `set_vault_dead_links` write
+/// happens only after a COMPLETE scan — a failure leaves the previous report
+/// untouched (T-22-20: never persist a partial scan). Same error contract:
+/// `anyhow::Result` up to the caller's best-effort `eprintln!` arm; the
+/// refresh outcome never depends on it (a refresh over a vault full of dead
+/// links still succeeds — criterion 3). `pub` so the background sync loop in
+/// main.rs reuses it.
+pub async fn record_dead_links_scan(
+    store: &Store,
+    slug: &str,
+    vault_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    // `vault_dir` is the book path: both native (`<src>/book`) and converted
+    // (`<src>/.morinet-build/book`) layouts resolve to the markdown source
+    // dir — the generated book itself is never scanned.
+    let Some(src) = webdav::source_dir_of(vault_dir) else {
+        return Ok(());
+    };
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let report = crate::dead_links::scan(&src)?;
+    store
+        .set_vault_dead_links(slug, &serde_json::to_string(&report)?)
+        .await
+}
+
 /// Phase 22 (D-05): the ONE sync→build→seed→log core, shared by the HTTP
 /// handler (`refresh_my_vault`) and the auto-refresh scheduler
 /// (`auto_refresh_tick`) — so every auto run lands in the wiki-changes log
@@ -3549,6 +3578,13 @@ pub async fn refresh_vault(
     // Best-effort OKF rescan (D-02): never changes the outcome.
     if let Err(e) = record_okf_scan(store, slug, &book_dir).await {
         eprintln!("okf-scan: scan failed for {slug}: {e}");
+    }
+    // Best-effort dead-links scan (D-09 / criterion 3): the refresh outcome
+    // NEVER depends on it — a vault full of dead links still builds and
+    // 303-redirects; a scan failure is logged, never fatal, and the previous
+    // report stays untouched (T-22-20).
+    if let Err(e) = record_dead_links_scan(store, slug, &book_dir).await {
+        eprintln!("dead-links: scan failed for {slug}: {e}");
     }
     Ok(book_dir)
 }
@@ -11593,6 +11629,197 @@ mod tests {
         assert_eq!(stats.version.as_deref(), Some("0.2"));
         assert_eq!(stats.concepts, 2);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    // ---- Phase 22 (plan 22-04): dead-links scan hook (OPS-02, D-09) ----
+
+    /// Fresh temp source dir for the dead-links hook tests (never the real
+    /// data/repos or data/ trees — synthetic fixtures only).
+    fn dl_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("morinet-deadlinks-hook-{tag}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn record_dead_links_scan_writes() {
+        let (_app, state) = test_router().await;
+        let src = dl_dir("writes");
+        okf_page(&src, "index.md", "# Home\n\nSee [[dead-link]].\n");
+        let book = src.join("book");
+        std::fs::create_dir_all(&book).unwrap();
+        state
+            .store
+            .seed_vault("dlwrites", "DL writes", &book)
+            .await
+            .unwrap();
+        record_dead_links_scan(&state.store, "dlwrites", &book)
+            .await
+            .unwrap();
+        let json = state
+            .store
+            .vault_dead_links("dlwrites")
+            .await
+            .unwrap()
+            .expect("scan wrote a report");
+        let report: crate::dead_links::DeadLinkReport = serde_json::from_str(&json).unwrap();
+        assert!(report.total >= 1, "scan saw the dead link: {report:?}");
+        assert!(
+            report
+                .links
+                .iter()
+                .any(|l| l.target == "dead-link" && l.kind == "missing"),
+            "expected a 'missing' entry for dead-link: {report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[tokio::test]
+    async fn record_dead_links_scan_skips_missing_source_dir() {
+        let (_app, state) = test_router().await;
+        let src = dl_dir("missing");
+        let book = src.join("book");
+        std::fs::create_dir_all(&book).unwrap();
+        state
+            .store
+            .seed_vault("dlmiss", "DL miss", &book)
+            .await
+            .unwrap();
+        // `gone/book` resolves to source dir `gone` which does NOT exist —
+        // source_dir_of never checks existence, the is_dir guard must skip.
+        let missing = src.join("gone").join("book");
+        record_dead_links_scan(&state.store, "dlmiss", &missing)
+            .await
+            .unwrap();
+        assert!(state
+            .store
+            .vault_dead_links("dlmiss")
+            .await
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[tokio::test]
+    async fn record_dead_links_scan_overwrites_on_rerun() {
+        let (_app, state) = test_router().await;
+        let src = dl_dir("rerun");
+        okf_page(&src, "a.md", "# A\n\n[[stale-dead]]\n");
+        let book = src.join("book");
+        std::fs::create_dir_all(&book).unwrap();
+        state
+            .store
+            .seed_vault("dlrerun", "DL rerun", &book)
+            .await
+            .unwrap();
+        record_dead_links_scan(&state.store, "dlrerun", &book)
+            .await
+            .unwrap();
+        // Fix the page: the second scan must REPLACE the blob, not accumulate.
+        okf_page(&src, "a.md", "# A\n\nfixed, no dead links.\n");
+        record_dead_links_scan(&state.store, "dlrerun", &book)
+            .await
+            .unwrap();
+        let json = state
+            .store
+            .vault_dead_links("dlrerun")
+            .await
+            .unwrap()
+            .unwrap();
+        let report: crate::dead_links::DeadLinkReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(report.total, 0, "stale report accumulated: {report:?}");
+        assert!(report.links.is_empty());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[tokio::test]
+    async fn refresh_records_dead_links_e2e() {
+        // Criterion 3: a refresh over a vault WITH dead links still SUCCEEDS
+        // (303) and leaves a report behind with both kinds present.
+        let (app, state) = test_router().await;
+        state
+            .store
+            .create_user("dl@x.fr", "pw", "reader")
+            .await
+            .unwrap();
+        let g = state.store.create_group("free").await.unwrap();
+        state.store.set_group_limit(g, Some(2)).await.unwrap();
+        state.store.add_group_member(g, "dl@x.fr").await.unwrap();
+        let url = wiki_repo("22-04-dl-e2e");
+        let headers = load_git_vault(&app, "dl@x.fr", "DL E2E", &url).await;
+        // Upstream gains a page with a missing link AND a malformed anchor
+        // (the B3Wiki `[[comparisons/...|alias]]` case, synthetic).
+        wiki_repo_commit(
+            "22-04-dl-e2e",
+            "broken.md",
+            "# Broken\n\nSee [[missing-page]] and [[comparisons/...|alias]].\n",
+        );
+        let res = req(app.clone(), "POST", "/vaults/dl-e2e/refresh", headers, None).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::SEE_OTHER,
+            "refresh must succeed (303) despite dead links"
+        );
+        let json = state
+            .store
+            .vault_dead_links("dl-e2e")
+            .await
+            .unwrap()
+            .expect("refresh recorded a dead-links report");
+        let report: crate::dead_links::DeadLinkReport = serde_json::from_str(&json).unwrap();
+        assert!(report.total >= 2, "expected >= 2 dead links: {report:?}");
+        let kinds: Vec<&str> = report.links.iter().map(|l| l.kind.as_str()).collect();
+        assert!(kinds.contains(&"missing"), "kinds: {kinds:?}");
+        assert!(
+            kinds.contains(&"malformed"),
+            "the [[comparisons/...|alias]] case must be malformed: {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_refresh_records_dead_links() {
+        // The auto path produces reports through the shared refresh core.
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("dl-tick");
+        let url = wiki_repo("22-04-dl-tick");
+        let repo_dir = data_dir.join("repos").join("dltick");
+        std::fs::create_dir_all(repo_dir.parent().unwrap()).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["clone", "-q", url.as_str(), repo_dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fixture clone failed: {out:?}");
+        store
+            .seed_vault("dltick", "DL Tick", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store.set_vault_source("dltick", &url).await.unwrap();
+        store
+            .set_auto_refresh_secs("dltick", Some(60))
+            .await
+            .unwrap();
+        wiki_repo_commit(
+            "22-04-dl-tick",
+            "broken.md",
+            "# Broken\n\nSee [[missing-page]].\n",
+        );
+        let n = auto_refresh_tick(&store, &data_dir).await;
+        assert_eq!(n, 1, "one due vault refreshed");
+        let json = store
+            .vault_dead_links("dltick")
+            .await
+            .unwrap()
+            .expect("auto refresh recorded a dead-links report");
+        let report: crate::dead_links::DeadLinkReport = serde_json::from_str(&json).unwrap();
+        assert!(report.total >= 1, "expected the dead link: {report:?}");
+        assert!(
+            report
+                .links
+                .iter()
+                .any(|l| l.target == "missing-page" && l.kind == "missing"),
+            "{report:?}"
+        );
     }
 
     #[test]

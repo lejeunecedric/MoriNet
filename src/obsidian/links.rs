@@ -147,45 +147,67 @@ pub fn rel_link(from_page: &str, target: &str) -> String {
 /// are copied verbatim — literal `[[…]]` inside them is content, not a link.
 pub fn rewrite(from_page: &str, body: &str, index: &VaultIndex) -> String {
     let mut out = String::with_capacity(body.len());
+    let mut pos = 0usize;
+    for (start, end) in scan_fragments(body) {
+        out.push_str(&body[pos..start]);
+        out.push_str(&rewrite_line(&body[start..end], from_page, index));
+        pos = end;
+    }
+    out.push_str(&body[pos..]);
+    out
+}
+
+/// The line-level half of the scanning contract, shared by [`rewrite`] and
+/// [`extract_wikilinks`] (Phase 22 OPS-02): ascending, non-overlapping byte
+/// ranges of `body` that sit OUTSIDE fenced code blocks and multi-line HTML
+/// comments. Everything between/around the ranges is verbatim content — a
+/// literal `[[…]]` there is never a link. Ranges never cross a line
+/// boundary. The branch structure mirrors the original `rewrite` loop
+/// exactly, so the rewriting output is byte-identical.
+fn scan_fragments(body: &str) -> Vec<(usize, usize)> {
+    let mut frags: Vec<(usize, usize)> = Vec::new();
     let mut in_fence = false;
     let mut in_comment = false;
+    let mut offset = 0usize;
     for line in body.split_inclusive('\n') {
+        let line_end = offset + line.len();
         let t = line.trim_start();
         if !in_comment && !t.is_empty() && (t.starts_with("```") || t.starts_with("~~~")) {
             in_fence = !in_fence;
-            out.push_str(line);
+            offset = line_end;
             continue;
         }
         if in_fence {
-            out.push_str(line);
+            offset = line_end;
             continue;
         }
         if in_comment {
-            match line.find("-->") {
-                Some(end) => {
-                    out.push_str(&line[..end + 3]);
-                    let rest = &line[end + 3..];
-                    if !rest.is_empty() {
-                        out.push_str(&rewrite_line(rest, from_page, index));
-                    }
-                    in_comment = false;
+            if let Some(end) = line.find("-->") {
+                let rest_start = offset + end + 3;
+                if rest_start < line_end {
+                    frags.push((rest_start, line_end));
                 }
-                None => out.push_str(line),
+                in_comment = false;
             }
+            // Else: still inside the comment — the line stays verbatim.
+            offset = line_end;
             continue;
         }
         // A comment opened without closing on this line: keep state.
         if let Some(start) = line.find("<!--") {
             if line[start..].find("-->").is_none() {
-                out.push_str(&rewrite_line(&line[..start], from_page, index));
-                out.push_str(&line[start..]);
+                if start > 0 {
+                    frags.push((offset, offset + start));
+                }
                 in_comment = true;
+                offset = line_end;
                 continue;
             }
         }
-        out.push_str(&rewrite_line(line, from_page, index));
+        frags.push((offset, line_end));
+        offset = line_end;
     }
-    out
+    frags
 }
 
 /// Rewrite links in one non-fenced line, preserving inline code and comments.
@@ -240,6 +262,65 @@ fn rewrite_line(line: &str, from_page: &str, index: &VaultIndex) -> String {
         }
     }
     out
+}
+
+/// Phase 22 (OPS-02): collect the raw inner text of every `[[...]]`
+/// occurrence in `body` that sits OUTSIDE code fences, inline code spans and
+/// HTML comments — the SAME scanning contract as [`rewrite`] (both share
+/// [`scan_fragments`] for the fence/comment layer). Alias and section
+/// markers are kept intact — the caller splits them; embeds are included
+/// (the leading `!` is preceding text, the inner is collected the same way).
+/// An unclosed `[[` without `]]` is ignored.
+pub fn extract_wikilinks(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (start, end) in scan_fragments(body) {
+        collect_line_wikilinks(&body[start..end], &mut out);
+    }
+    out
+}
+
+/// The collect twin of [`rewrite_line`]: walk one fragment and push the raw
+/// inner text of every `[[…]]` found outside inline code spans and comments.
+/// The traversal mirrors `rewrite_line` marker-for-marker (backtick runs,
+/// `<!--` … `-->`, `[[` … `]]`) so the two can never drift on what counts as
+/// a link.
+fn collect_line_wikilinks(line: &str, out: &mut Vec<String>) {
+    let mut rest = line;
+    while !rest.is_empty() {
+        let tick = rest.find('`');
+        let comment = rest.find("<!--");
+        let link = rest.find("[[");
+        let Some(n) = [tick, comment, link].into_iter().flatten().min() else {
+            break;
+        };
+        rest = &rest[n..];
+        if rest.starts_with('`') {
+            // Inline code span: skip through the matching backtick run.
+            let run = rest.chars().take_while(|c| *c == '`').count();
+            match rest[run..].find(&rest[..run]) {
+                Some(c) => {
+                    let end = run + c + run;
+                    rest = &rest[end..];
+                }
+                None => {
+                    rest = &rest[run..];
+                }
+            }
+        } else if rest.starts_with("<!--") {
+            let end = rest.find("-->").map(|e| e + 3).unwrap_or(rest.len());
+            rest = &rest[end..];
+        } else {
+            // A wikilink — the raw inner is collected as-is (embeds included:
+            // a glued `!` is preceding text, not part of the inner).
+            let inner_rest = &rest[2..];
+            let Some(end) = inner_rest.find("]]") else {
+                // Unterminated `[[`: ignored (rewrite_line stops here too).
+                break;
+            };
+            out.push(inner_rest[..end].to_string());
+            rest = &inner_rest[end + 2..];
+        }
+    }
 }
 
 /// Render one wikilink (content between `[[` and `]]`).
@@ -518,5 +599,74 @@ mod tests {
             "oracle ok: {} pages, {rewritten_links} links rewritten, {missing} inert missing",
             pages.len()
         );
+    }
+
+    // ---- Phase 22 (plan 22-04): extract_wikilinks contract ----
+    // The collector must mirror `rewrite`'s fence/code/comment contract:
+    // only `[[…]]` OUTSIDE fences, inline code spans and HTML comments is
+    // collected, with the raw inner text intact (alias/section kept).
+
+    #[test]
+    fn extract_wikilinks_collects_plain_alias_section_and_embed() {
+        let body = "See [[a]], [[a|alias]], [[a#section]] and ![[img.png]] here.\n";
+        assert_eq!(
+            extract_wikilinks(body),
+            vec!["a", "a|alias", "a#section", "img.png"]
+        );
+    }
+
+    #[test]
+    fn extract_wikilinks_keeps_raw_inner_with_spaces_and_path() {
+        // The inner is collected RAW — the caller (dead_links::scan) splits
+        // alias/section and resolves. Spaced targets must survive intact.
+        let body = "[[Some Page]] and [[entities/king-crimson|KC]] and [[p#S|A]]\n";
+        assert_eq!(
+            extract_wikilinks(body),
+            vec!["Some Page", "entities/king-crimson|KC", "p#S|A"]
+        );
+    }
+
+    #[test]
+    fn extract_wikilinks_skips_fences_inline_code_and_comments() {
+        let body = concat!(
+            "Real [[yes]] link.\n",
+            "\n",
+            "```md\n",
+            "let s = \"[[fenced]]\"; // literal\n",
+            "```\n",
+            "\n",
+            "Inline `[[inline-code]]` stays.\n",
+            "\n",
+            "~~~\n",
+            "[[tilde-fenced]]\n",
+            "~~~\n",
+            "\n",
+            "<!-- [[commented]] -->\n",
+            "\n",
+            "<!--\n",
+            "[[multiline-comment]]\n",
+            "-->\n",
+            "Tail [[tail]].\n",
+        );
+        assert_eq!(extract_wikilinks(body), vec!["yes", "tail"]);
+    }
+
+    #[test]
+    fn extract_wikilinks_ignores_unclosed_and_empty() {
+        // Unclosed `[[` without `]]` is ignored (same as rewrite_line).
+        assert_eq!(
+            extract_wikilinks("dangling [[unclosed\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(extract_wikilinks("no links at all\n"), Vec::<String>::new());
+        assert_eq!(extract_wikilinks(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn extract_wikilinks_collects_across_mixed_lines() {
+        // Fence state carries across lines; a link right after a closing
+        // fence is collected, one right after an opening fence is not.
+        let body = "```\n[[in]]\n```\n[[out]]\n`[[code]]`\n[[end]]\n";
+        assert_eq!(extract_wikilinks(body), vec!["out", "end"]);
     }
 }
