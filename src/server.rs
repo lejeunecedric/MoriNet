@@ -3372,6 +3372,73 @@ pub async fn record_okf_scan(
         .await
 }
 
+/// Phase 22 (D-05): the ONE sync→build→seed→log core, shared by the HTTP
+/// handler (`refresh_my_vault`) and the auto-refresh scheduler
+/// (`auto_refresh_tick`) — so every auto run lands in the wiki-changes log
+/// exactly like a manual Refresh (criterion 1). Stage errors are FLATTENED
+/// with `map_err` into the handler's exact strings (T-22-08): `convert()`
+/// adds its own context layers, and anyhow's `{e:#}` would render the FULL
+/// chain — more verbose than today's `format!("refresh failed: {e}")`.
+/// Flattening reproduces today's strings byte-for-byte under ANY underlying
+/// chain. Returns the book_dir. 22-04 wires the dead-links scan in HERE —
+/// the single call site.
+pub async fn refresh_vault(
+    store: &Store,
+    data_dir: &std::path::Path,
+    slug: &str,
+) -> anyhow::Result<PathBuf> {
+    // The upstream URL is normally remembered at load time. For a vault loaded
+    // before that column existed, recover it from the clone's git remote.
+    let url = match store.vault_source(slug).await.ok().flatten() {
+        Some(u) => u,
+        None => match git_remote_url(&data_dir.join("repos").join(slug)) {
+            Some(u) => {
+                let _ = store.set_vault_source(slug, &u).await;
+                u
+            }
+            None => {
+                anyhow::bail!(
+                    "this vault has no upstream to refresh (it was not loaded from GitHub)"
+                )
+            }
+        },
+    };
+    let Some(name) = store.vault_name(slug).await.ok().flatten() else {
+        anyhow::bail!("unknown vault");
+    };
+    use crate::sources::VaultSource as _;
+    let repo_dir = data_dir.join("repos").join(slug);
+    let old_head = git_head_oid(&repo_dir);
+    let src = crate::sources::GitSource::github(url, None, repo_dir.clone());
+    let book_dir = src
+        .sync()
+        .and_then(|d| src.build(&d, &name))
+        .map_err(|e| anyhow::anyhow!("refresh failed: {e}"))?;
+    store
+        .seed_vault(slug, &name, &book_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("could not register the refreshed book: {e}"))?;
+    // Best-effort change log (D-04): only when HEAD actually moved; any
+    // failure is eprintln'd and never changes the caller's outcome.
+    if let (Some(old), Some(new)) = (old_head, git_head_oid(&repo_dir)) {
+        if old != new {
+            if let Err(e) = record_vault_changes(store, slug, &repo_dir, old, new).await {
+                eprintln!("vault-changes: refresh log failed for {slug}: {e}");
+            }
+        }
+    }
+    // Best-effort OKF rescan (D-02): never changes the outcome.
+    if let Err(e) = record_okf_scan(store, slug, &book_dir).await {
+        eprintln!("okf-scan: scan failed for {slug}: {e}");
+    }
+    Ok(book_dir)
+}
+
+/// `POST /vaults/{slug}/refresh` — Phase 22 (D-05): the HTTP layer is ONLY
+/// the access gate + redirect/error mapping; the sync→build→seed→log core
+/// lives in `refresh_vault`, shared with the scheduler. Stage errors are
+/// pre-flattened there (T-22-08), so the plain `{e}` render below reproduces
+/// the pre-extraction handler's strings byte-for-byte.
 async fn refresh_my_vault(
     State(state): State<SharedState>,
     Extension(claims): Extension<Claims>,
@@ -3384,54 +3451,78 @@ async fn refresh_my_vault(
     if !access.can_write() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // The upstream URL is normally remembered at load time. For a vault loaded
-    // before that column existed, recover it from the clone's git remote.
-    let url = match state.store.vault_source(&slug).await.ok().flatten() {
-        Some(u) => u,
-        None => match git_remote_url(&state.cfg.data_dir.join("repos").join(&slug)) {
-            Some(u) => {
-                let _ = state.store.set_vault_source(&slug, &u).await;
-                u
+    match refresh_vault(&state.store, &state.cfg.data_dir, &slug).await {
+        Ok(_) => Redirect::to(&format!("/vault/{slug}/")).into_response(),
+        Err(e) => error_page(&format!("{e}")),
+    }
+}
+
+/// Phase 22 (D-04/D-06): one best-effort scheduler tick — refresh every due
+/// vault SEQUENTIALLY (no join_all: a slow git clone must not pile up; ticks
+/// never overlap) with per-vault error isolation (T-22-06): a failure is
+/// eprintln'd + recorded in `last_auto_refresh_error`, and `last_auto_refresh`
+/// is NOT advanced → the vault retries next tick while the book keeps serving.
+/// Returns the number of successful refreshes. A failing due query degrades
+/// to `0` — the loop never panics, never wedges.
+pub async fn auto_refresh_tick(store: &Store, data_dir: &std::path::Path) -> usize {
+    let due = match store.auto_refresh_due_slugs().await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("auto-refresh: due query failed: {e}");
+            return 0;
+        }
+    };
+    let mut ok = 0;
+    for slug in due {
+        // D-03 defensive skip: a vault with no refreshable source is logged
+        // and skipped — never written to the error column. (Checker W3: this
+        // pre-check uses `vault_source` only, NOT refresh_vault's git-remote
+        // fallback, so a legacy vault (source_url NULL + git remote, never
+        // refreshed) is skipped here though a manual Refresh would succeed —
+        // accepted limitation, recorded in the SUMMARY.)
+        match store.vault_source(&slug).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                eprintln!("auto-refresh: '{slug}' skipped, no refreshable source");
+                continue;
             }
-            None => {
-                return error_page(
-                    "this vault has no upstream to refresh (it was not loaded from GitHub)",
-                )
+            Err(e) => {
+                // Degraded DB on the pre-check: record it and keep the loop
+                // alive (T-22-06) — same isolation as a failed run.
+                eprintln!("auto-refresh: '{slug}' source lookup failed: {e}");
+                if let Err(e2) = store.set_auto_refresh_error(&slug, &format!("{e}")).await {
+                    eprintln!("auto-refresh: '{slug}' error record failed: {e2}");
+                }
+                continue;
             }
-        },
-    };
-    let Some(name) = state.store.vault_name(&slug).await.ok().flatten() else {
-        return error_page("unknown vault");
-    };
-    use crate::sources::VaultSource as _;
-    let repo_dir = state.cfg.data_dir.join("repos").join(&slug);
-    let old_head = git_head_oid(&repo_dir);
-    let src = crate::sources::GitSource::github(url, None, repo_dir.clone());
-    let book_dir = match src.sync().and_then(|d| src.build(&d, &name)) {
-        Ok(b) => b,
-        Err(e) => return error_page(&format!("refresh failed: {e}")),
-    };
-    match state.store.seed_vault(&slug, &name, &book_dir).await {
-        Ok(()) => {
-            // Best-effort change log (D-04): only when HEAD actually moved;
-            // any failure is eprintln'd and the redirect stays byte-identical.
-            if let (Some(old), Some(new)) = (old_head, git_head_oid(&repo_dir)) {
-                if old != new {
-                    if let Err(e) =
-                        record_vault_changes(&state.store, &slug, &repo_dir, old, new).await
-                    {
-                        eprintln!("vault-changes: refresh log failed for {slug}: {e}");
-                    }
+        }
+        match refresh_vault(store, data_dir, &slug).await {
+            Ok(_) => {
+                if let Err(e) = store.mark_auto_refresh_ok(&slug).await {
+                    // Bookkeeping failures must not stop the loop (D-06).
+                    eprintln!("auto-refresh: '{slug}' stamp failed: {e}");
+                }
+                ok += 1;
+            }
+            Err(e) => {
+                // D-06: record + retry next tick; last_auto_refresh untouched.
+                eprintln!("auto-refresh: '{slug}' failed: {e}");
+                if let Err(e2) = store.set_auto_refresh_error(&slug, &format!("{e}")).await {
+                    eprintln!("auto-refresh: '{slug}' error record failed: {e2}");
                 }
             }
-            // Best-effort OKF rescan (D-02): never changes the redirect.
-            if let Err(e) = record_okf_scan(&state.store, &slug, &book_dir).await {
-                eprintln!("okf-scan: scan failed for {slug}: {e}");
-            }
-            Redirect::to(&format!("/vault/{slug}/")).into_response()
         }
-        Err(e) => error_page(&format!("could not register the refreshed book: {e}")),
     }
+    ok
+}
+
+/// Phase 22 (D-01): the global sync loop's skip decision, extracted as a pure
+/// predicate so the no-double-refresh guarantee is locked by an automated test
+/// (`global_loop_skips_predicate`, checker W5) instead of source inspection
+/// alone. True only when the vault opted into per-vault auto-refresh
+/// (`Some(s)` with `s > 0`); called from main.rs's global loop body.
+pub fn global_loop_skips(auto_refresh_secs: Option<i64>) -> bool {
+    matches!(auto_refresh_secs, Some(s) if s > 0)
 }
 
 /// `POST /vaults/create` — a signed-in user loads a GitHub vault into their
@@ -5576,6 +5667,414 @@ mod tests {
             .await
             .unwrap();
         assert!(rows.is_empty(), "no-op refresh must log nothing");
+    }
+
+    // ---------- Phase 22 / PLAN 22-02: shared refresh core + scheduler tick ----------
+
+    /// Unique-per-test temp data dir (never keyed by PID alone — the
+    /// export-suite flake rule): the `repos/<slug>` clones land here,
+    /// isolated from every sibling test.
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("morinet-22-02-{tag}-data"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// T-22-08: the extracted core bails with the EXISTING no-upstream string,
+    /// byte-identical, when the vault has neither a source_url nor a clone.
+    #[tokio::test]
+    async fn refresh_vault_no_upstream_bails() {
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("rv-noup");
+        store
+            .seed_vault("rvnoup", "RV Noup", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        // No source_url, no repos/<slug> clone → nothing to recover.
+        let err = refresh_vault(&store, &data_dir, "rvnoup")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err}"),
+            "this vault has no upstream to refresh (it was not loaded from GitHub)"
+        );
+    }
+
+    /// D-05 / criterion 1: the shared core, called directly (the scheduler's
+    /// exact call shape), logs wiki changes with actor '' and forced false —
+    /// the same semantics a manual Refresh produces.
+    #[tokio::test]
+    async fn refresh_vault_direct_call_logs_changes() {
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("rv-direct");
+        let url = wiki_repo("22-02-direct");
+        store
+            .seed_vault("rvdirect", "RV Direct", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store.set_vault_source("rvdirect", &url).await.unwrap();
+        // First call clones at HEAD1 (old_head None → no rows) and builds.
+        let book1 = refresh_vault(&store, &data_dir, "rvdirect").await.unwrap();
+        assert!(
+            book1.join("index.html").is_file(),
+            "built book at {book1:?}"
+        );
+        // Upstream moves; the second call must log the change.
+        wiki_repo_commit("22-02-direct", "new-page.md", "# New Page\n\nFresh.\n");
+        let book2 = refresh_vault(&store, &data_dir, "rvdirect").await.unwrap();
+        assert!(
+            book2.join("index.html").is_file(),
+            "rebuilt book at {book2:?}"
+        );
+        // D-05 semantics: actor '' / forced false on every row.
+        let rows = store
+            .vault_changes_for_path("rvdirect", "new-page.md", 10)
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "expected change rows for new-page.md");
+        for (_ts, kind, actor, _event_id, forced) in &rows {
+            assert_eq!(kind, "added");
+            assert_eq!(actor, "", "D-05: refresh rows carry actor ''");
+            assert_eq!(*forced, 0, "D-05: refresh rows are never forced");
+        }
+    }
+
+    /// T-22-08: stage errors are FLATTENED with map_err — both the plain
+    /// `{e}` render (what the handler emits) and the `{e:#}` alternate stay
+    /// the single-line "refresh failed: ..." string of the old handler.
+    #[tokio::test]
+    async fn refresh_error_stage_parity() {
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("rv-parity");
+        store
+            .seed_vault("rvparity", "RV Parity", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store
+            .set_vault_source("rvparity", "file:///nonexistent-morinet-22-02-parity.git")
+            .await
+            .unwrap();
+        let err = refresh_vault(&store, &data_dir, "rvparity")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("refresh failed: "),
+            "alternate render over-expanded: {err:#}"
+        );
+        assert!(
+            format!("{err}").starts_with("refresh failed: "),
+            "plain render drifted: {err}"
+        );
+    }
+
+    /// D-04 / criterion 1: a due vault refreshes itself on the tick — book
+    /// rebuilt, last_auto_refresh stamped, and the run lands in the
+    /// wiki-changes log exactly like a manual Refresh (actor '' / forced 0).
+    #[tokio::test]
+    async fn auto_refresh_tick_refreshes_due_vault() {
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("tick-ok");
+        let url = wiki_repo("22-02-tick-ok");
+        // Vault "loaded" at HEAD1: clone the fixture into repos/<slug>.
+        let repo_dir = data_dir.join("repos").join("tickok");
+        std::fs::create_dir_all(repo_dir.parent().unwrap()).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["clone", "-q", url.as_str(), repo_dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fixture clone failed: {out:?}");
+        store
+            .seed_vault("tickok", "Tick Ok", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store.set_vault_source("tickok", &url).await.unwrap();
+        store
+            .set_auto_refresh_secs("tickok", Some(60))
+            .await
+            .unwrap();
+        assert!(
+            store.last_auto_refresh("tickok").await.unwrap().is_none(),
+            "setup: never auto-refreshed"
+        );
+        // Upstream moves after the load.
+        wiki_repo_commit("22-02-tick-ok", "new-page.md", "# New Page\n\nFresh.\n");
+
+        let n = auto_refresh_tick(&store, &data_dir).await;
+        assert_eq!(n, 1, "one due vault refreshed");
+        // Book rebuilt: book_path moved off the dummy seed onto the real book.
+        let (book_path,): (String,) =
+            sqlx::query_as("SELECT book_path FROM vaults WHERE slug = 'tickok'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_ne!(book_path, data_dir.join("dummy").display().to_string());
+        assert!(
+            std::path::Path::new(&book_path)
+                .join("index.html")
+                .is_file(),
+            "book not rebuilt at {book_path}"
+        );
+        // last_auto_refresh advanced.
+        assert!(
+            store.last_auto_refresh("tickok").await.unwrap().is_some(),
+            "stamp not advanced"
+        );
+        // Criterion 1: the auto run logged wiki-changes like a manual Refresh.
+        let rows = store
+            .recent_vault_changes("tickok", 5, 30, 90)
+            .await
+            .unwrap();
+        assert!(
+            rows.iter().any(|r| r.2 == "added" && r.3 == "new-page.md"),
+            "expected added new-page.md, got {rows:?}"
+        );
+        let per_path = store
+            .vault_changes_for_path("tickok", "new-page.md", 10)
+            .await
+            .unwrap();
+        assert!(!per_path.is_empty(), "no change rows for new-page.md");
+        for (_ts, _kind, actor, _event_id, forced) in &per_path {
+            assert_eq!(actor, "", "D-05: auto-refresh rows carry actor ''");
+            assert_eq!(*forced, 0, "D-05: auto-refresh rows are never forced");
+        }
+    }
+
+    /// D-06 / criterion 2 + T-22-06: a failing auto-run is recorded, never
+    /// advances last_auto_refresh (so the next tick retries), and never stops
+    /// the other vaults in the same tick (per-vault isolation).
+    #[tokio::test]
+    async fn auto_refresh_tick_records_failure_without_advancing() {
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("tick-fail");
+        store
+            .seed_vault("failvault", "Fail Vault", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store
+            .set_vault_source("failvault", "file:///nonexistent-morinet-22-02-fail.git")
+            .await
+            .unwrap();
+        store
+            .set_auto_refresh_secs("failvault", Some(60))
+            .await
+            .unwrap();
+
+        // Tick 1: the clone fails → recorded, nothing counted, no advance.
+        let n = auto_refresh_tick(&store, &data_dir).await;
+        assert_eq!(n, 0, "a failed refresh counts as nothing");
+        let err = store
+            .last_auto_refresh_error("failvault")
+            .await
+            .unwrap()
+            .expect("failure recorded in the error column");
+        assert!(err.contains("refresh failed"), "error column: {err}");
+        assert!(
+            store
+                .last_auto_refresh("failvault")
+                .await
+                .unwrap()
+                .is_none(),
+            "failed run must NOT advance last_auto_refresh (D-06)"
+        );
+
+        // Tick 2: still due (never advanced) → retries and fails the same way.
+        let n2 = auto_refresh_tick(&store, &data_dir).await;
+        assert_eq!(n2, 0, "retry of the broken vault still fails");
+        assert!(
+            store
+                .last_auto_refresh_error("failvault")
+                .await
+                .unwrap()
+                .is_some(),
+            "error column still set after the retry tick"
+        );
+        assert!(
+            store
+                .last_auto_refresh("failvault")
+                .await
+                .unwrap()
+                .is_none(),
+            "still never advanced across retries"
+        );
+
+        // Per-vault isolation (T-22-06): a healthy vault due in the SAME tick
+        // still refreshes despite the broken one failing.
+        let url = wiki_repo("22-02-iso");
+        store
+            .seed_vault("okvault", "Ok Vault", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store.set_vault_source("okvault", &url).await.unwrap();
+        store
+            .set_auto_refresh_secs("okvault", Some(60))
+            .await
+            .unwrap();
+        let n3 = auto_refresh_tick(&store, &data_dir).await;
+        assert_eq!(
+            n3, 1,
+            "the healthy vault refreshes alongside the broken one"
+        );
+        assert!(
+            store.last_auto_refresh("okvault").await.unwrap().is_some(),
+            "healthy vault stamped"
+        );
+        assert!(
+            store
+                .last_auto_refresh("failvault")
+                .await
+                .unwrap()
+                .is_none(),
+            "broken vault still not advanced"
+        );
+        assert!(
+            store
+                .last_auto_refresh_error("failvault")
+                .await
+                .unwrap()
+                .is_some(),
+            "broken vault error still recorded"
+        );
+    }
+
+    /// D-02 / criterion 4: disabled (NULL) and fresh vaults are never due;
+    /// disabling an enabled vault removes it from the due query — scheduled
+    /// runs stop, and no columns are written for skipped vaults.
+    #[tokio::test]
+    async fn auto_refresh_tick_skips_disabled_and_fresh() {
+        let store = fixture_store().await;
+        let data_dir = temp_data_dir("tick-skip");
+        let url = wiki_repo("22-02-skip");
+
+        // A: never opted in (secs NULL). A valid source makes a regression
+        // loud — the vault would actually refresh and get stamped.
+        store
+            .seed_vault("dis-one", "Dis One", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store.set_vault_source("dis-one", &url).await.unwrap();
+
+        // B: opted in but FRESH (stamped just now). Broken source on purpose:
+        // if the freshness guard ever regresses, the refresh fails and writes
+        // the error column — detectable instead of silent.
+        store
+            .seed_vault("fresh-one", "Fresh One", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store
+            .set_vault_source("fresh-one", "file:///nonexistent-morinet-22-02-fresh.git")
+            .await
+            .unwrap();
+        store
+            .set_auto_refresh_secs("fresh-one", Some(60))
+            .await
+            .unwrap();
+        store.mark_auto_refresh_ok("fresh-one").await.unwrap();
+        let fresh_before = store
+            .last_auto_refresh("fresh-one")
+            .await
+            .unwrap()
+            .expect("stamped by setup");
+
+        // C: was enabled AND due (last NULL) — then DISABLED (criterion 4).
+        store
+            .seed_vault("off-one", "Off One", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store.set_vault_source("off-one", &url).await.unwrap();
+        store
+            .set_auto_refresh_secs("off-one", Some(60))
+            .await
+            .unwrap();
+        store.set_auto_refresh_secs("off-one", None).await.unwrap();
+
+        // D: enabled AND due (secs=60, last NULL) but NO refreshable source
+        // (no source_url, no repos/<slug> clone) → D-03 defensive skip:
+        // logged, never written to the error column. If the pre-check ever
+        // regressed, refresh_vault would bail "no upstream" and write the
+        // error column — detectable here.
+        store
+            .seed_vault("nosrc-one", "NoSrc One", &data_dir.join("dummy"))
+            .await
+            .unwrap();
+        store
+            .set_auto_refresh_secs("nosrc-one", Some(60))
+            .await
+            .unwrap();
+
+        let n = auto_refresh_tick(&store, &data_dir).await;
+        assert_eq!(
+            n, 0,
+            "nothing is due: disabled + fresh + source-less vaults only"
+        );
+        // A: no column writes.
+        assert!(
+            store.last_auto_refresh("dis-one").await.unwrap().is_none(),
+            "never-opted-in vault must not be stamped"
+        );
+        assert!(
+            store
+                .last_auto_refresh_error("dis-one")
+                .await
+                .unwrap()
+                .is_none(),
+            "A: no error written"
+        );
+        // B: stamp unchanged, no error.
+        assert_eq!(
+            store.last_auto_refresh("fresh-one").await.unwrap().unwrap(),
+            fresh_before,
+            "fresh vault must not be re-stamped"
+        );
+        assert!(
+            store
+                .last_auto_refresh_error("fresh-one")
+                .await
+                .unwrap()
+                .is_none(),
+            "B: no error written"
+        );
+        // C: disabling removed it from the due query.
+        assert!(
+            store.last_auto_refresh("off-one").await.unwrap().is_none(),
+            "disabled vault must not be stamped"
+        );
+        assert!(
+            store
+                .last_auto_refresh_error("off-one")
+                .await
+                .unwrap()
+                .is_none(),
+            "C: no error written"
+        );
+        // D: due but source-less → skipped with NO column writes (D-03).
+        assert!(
+            store
+                .last_auto_refresh("nosrc-one")
+                .await
+                .unwrap()
+                .is_none(),
+            "D: source-less vault must not be stamped"
+        );
+        assert!(
+            store
+                .last_auto_refresh_error("nosrc-one")
+                .await
+                .unwrap()
+                .is_none(),
+            "D: source-less vault must never hit the error column"
+        );
+    }
+
+    /// D-01 (checker W5): the global loop's skip decision is a pure
+    /// predicate — only opted-in vaults (Some(s) with s > 0) are skipped.
+    #[test]
+    fn global_loop_skips_predicate() {
+        assert!(!global_loop_skips(None));
+        assert!(!global_loop_skips(Some(0)));
+        assert!(!global_loop_skips(Some(-1)));
+        assert!(global_loop_skips(Some(60)));
+        assert!(global_loop_skips(Some(3600)));
     }
 
     #[tokio::test]

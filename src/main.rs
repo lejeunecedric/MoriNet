@@ -247,6 +247,15 @@ async fn serve(config_path: PathBuf, vault: Option<PathBuf>) -> anyhow::Result<(
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
                 for (slug, source, name) in &github_sources {
+                    // Phase 22 (D-01): per-vault auto-refresh takes precedence —
+                    // a vault that opted in (auto_refresh_secs > 0) is owned by
+                    // the scheduler below; refreshing it here too would double
+                    // the work. Lookup Err → proceed as today (a degraded DB
+                    // fails seed_vault right after anyway).
+                    let secs = bg_store.auto_refresh_secs(slug).await.unwrap_or(None);
+                    if morinet::server::global_loop_skips(secs) {
+                        continue;
+                    }
                     match source.sync().and_then(|d| source.build(&d, name)) {
                         Ok(book_dir) => {
                             if let Err(e) = bg_store.seed_vault(slug, name, &book_dir).await {
@@ -260,6 +269,22 @@ async fn serve(config_path: PathBuf, vault: Option<PathBuf>) -> anyhow::Result<(
                         Err(e) => eprintln!("background sync '{}' failed: {e}", slug),
                     }
                 }
+            }
+        });
+    }
+
+    // Phase 22 (D-04): per-vault auto-refresh scheduler — spawned
+    // UNCONDITIONALLY (runtime-created vaults via /vaults/create are DB-driven
+    // and never appear in the config-built github_sources list). Sleep-first
+    // house style: the first tick lands 60s after boot; ticks are sequential,
+    // so a slow tick delays the next rather than piling up.
+    {
+        let sched_store = store.clone();
+        let sched_data_dir = data_dir.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                morinet::server::auto_refresh_tick(&sched_store, &sched_data_dir).await;
             }
         });
     }
