@@ -835,6 +835,20 @@ fn apply_vault_display_options(html: &mut String, keep_page_numbers: bool, theme
     }
 }
 
+/// Phase 22 (D-11, FLAGGED Phase 19 D-03): the dead-links banner — ONE
+/// inline-styled element with ZERO assets/*.css edits (inline styles also
+/// dodge the stale include_str! rebuilt-converted-vault problem). The
+/// banner carries NO link targets — only the numeric total + the escaped
+/// slug (T-22-25). Styled with mdBook theme CSS variables + fallbacks so
+/// it adapts to the vault's theme; persistent while total > 0, not
+/// dismissible in v1.
+fn dead_links_banner_html(slug: &str, total: usize) -> String {
+    format!(
+        "<div id=\"morinet-dead-links\" style=\"background: var(--sidebar-bg, #fff3cd); color: var(--fg, #856404); padding: 8px 16px; border-bottom: 1px solid var(--table-border, #e0d4a8); font-size: 14px;\">⚠ {total} dead link(s) in this vault — <a href=\"/vault/{slug}/stats#dead-links\" style=\"color: inherit;\">view report</a></div>",
+        slug = html_escape(slug),
+    )
+}
+
 /// ACL check + safe file serving from the vault's compiled book directory.
 /// Issue #9: every served vault page must carry the vault chrome (zoom +
 /// Close vault). Converted vaults already wire `theme/zoom.css` +
@@ -842,17 +856,24 @@ fn apply_vault_display_options(html: &mut String, keep_page_numbers: bool, theme
 /// mdBook vaults have no `theme/` files at all, so inline the chrome assets
 /// at serve time. Pages that already reference the chrome get nothing extra.
 ///
-/// Two distinct passes (D-08, CONTEXT pitfall): PASS 1 injects the chrome
-/// (skipped for converted pages that already wire it — the early-return must
-/// NOT gate the options); PASS 2 applies the per-vault display options to
-/// ALL HTML pages, converted or native.
-fn inject_vault_chrome(bytes: Vec<u8>, keep_page_numbers: bool, theme: &str) -> Vec<u8> {
+/// Three distinct passes (D-08, CONTEXT pitfall; Phase 22 D-11): PASS 1
+/// injects the chrome (skipped for converted pages that already wire it —
+/// the early-return must NOT gate the other passes); the banner pass
+/// inserts the dead-links banner right after the `<body>` opening tag on
+/// ALL pages (independent of PASS 1); PASS 2 applies the per-vault display
+/// options to ALL HTML pages, converted or native.
+fn inject_vault_chrome(
+    bytes: Vec<u8>,
+    keep_page_numbers: bool,
+    theme: &str,
+    dead_links_banner: Option<&str>,
+) -> Vec<u8> {
     let Ok(html) = std::str::from_utf8(&bytes) else {
         return bytes; // not UTF-8: leave binary/odd payloads alone
     };
     let mut html = html.to_string();
     // PASS 1 — vault chrome. Converted pages already reference zoom.css /
-    // morinet.js: skip injection, but fall through to the option pass.
+    // morinet.js: skip injection, but fall through to the other passes.
     if !html.contains("zoom.css") && !html.contains("morinet.js") {
         if let Some(pos) = html.rfind("</body>") {
             let mut out = String::with_capacity(html.len() + 8192);
@@ -864,6 +885,20 @@ fn inject_vault_chrome(bytes: Vec<u8>, keep_page_numbers: bool, theme: &str) -> 
             out.push_str("</script>");
             out.push_str(&html[pos..]);
             html = out;
+        }
+    }
+    // BANNER pass — Phase 22 (D-11): INDEPENDENT of the chrome pass, so it
+    // runs on ALL vault HTML pages including converted pages that hit the
+    // PASS-1 early-return. Inserted immediately AFTER the first `<body...>`
+    // opening tag; no `<body>` tag → skip defensively, never panic
+    // (T-22-25). The banner string is server-built (numeric total +
+    // escaped slug only) — never user-controlled HTML.
+    if let Some(banner) = dead_links_banner {
+        if let Some(body_start) = html.find("<body") {
+            if let Some(gt) = html[body_start..].find('>') {
+                let insert_at = body_start + gt + 1;
+                html.insert_str(insert_at, banner);
+            }
         }
     }
     // PASS 2 — per-vault display options, for every HTML page.
@@ -894,6 +929,29 @@ async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str)
     };
     let book_dir = std::path::PathBuf::from(&vault.vault.book_path);
 
+    // Phase 22 (D-11): the dead-links banner is OWNER-GATED on the
+    // serve-path AccessibleVault's `personal` flag — one indexed point
+    // query on the hot path, owner views only; readers/sharees skip the
+    // fetch ENTIRELY (T-22-26/27). Accepted limitation (planner decision
+    // c): an admin viewing a non-personal-scope vault gets the stats
+    // report but not the banner — mirrors the stats owner-panel audience
+    // without a hot-path role_for query. Parse failure or total == 0 →
+    // no banner (defensive serde, the okf_line T-18-03 pattern).
+    let dead_links_banner: Option<String> = if vault.personal {
+        state
+            .store
+            .vault_dead_links(slug)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<crate::dead_links::DeadLinkReport>(&j).ok())
+            .filter(|r| r.total > 0)
+            .map(|r| dead_links_banner_html(slug, r.total))
+    } else {
+        None
+    };
+    let dead_links_banner = dead_links_banner.as_deref();
+
     // Normalize the requested path and reject traversal (`..` escapes).
     let rel = rest.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -916,6 +974,7 @@ async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str)
                             bytes,
                             vault.vault.keep_page_numbers,
                             &vault.vault.theme,
+                            dead_links_banner,
                         ),
                     )
                         .into_response()
@@ -928,9 +987,14 @@ async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str)
                 log_web_access(state, email, slug, rel);
                 let ct = content_type(rel);
                 let body = if ct.starts_with("text/html") {
-                    inject_vault_chrome(bytes, vault.vault.keep_page_numbers, &vault.vault.theme)
+                    inject_vault_chrome(
+                        bytes,
+                        vault.vault.keep_page_numbers,
+                        &vault.vault.theme,
+                        dead_links_banner,
+                    )
                 } else {
-                    bytes
+                    bytes // non-HTML: no chrome, no banner
                 };
                 ([(axum::http::header::CONTENT_TYPE, ct)], body).into_response()
             }
@@ -3282,6 +3346,56 @@ async fn vault_stats(
             })
             .collect()
     };
+    // Dead links section (Phase 22, D-08/D-10): owner panel only — the
+    // sharee early-return above structurally precedes this code (T-22-27).
+    // Rendered from the STORED dead_links_json only, never re-scanned at
+    // render. Defensive serde (the okf_line T-18-03 pattern): NULL (never
+    // scanned) or unparseable → the section is omitted ENTIRELY, never a
+    // panic, never a broken page (T-22-24). Every interpolated target/page/
+    // kind goes through html_escape — the strings originate from vault
+    // content, i.e. attacker-controlled (T-22-23). Zero new CSS: reuses the
+    // Wiki-changes h2/table/p conventions (Phase 19 D-03).
+    let dead_links_html: String = state
+        .store
+        .vault_dead_links(&slug)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str::<crate::dead_links::DeadLinkReport>(&j).ok())
+        .map(|report| {
+            let date = epoch_secs_to_utc_date(report.scanned_at);
+            if report.total == 0 {
+                return format!(
+                    "<h2 id=\"dead-links\">Dead links</h2>\n<p>No dead links found (scanned {date}).</p>"
+                );
+            }
+            let rows: String = report
+                .links
+                .iter()
+                .map(|l| {
+                    format!(
+                        "<tr><td>{t}</td><td>{p}</td><td>{k}</td></tr>",
+                        t = html_escape(&l.target),
+                        p = html_escape(&l.page),
+                        k = html_escape(&l.kind),
+                    )
+                })
+                .collect();
+            // total keeps the TRUE count beyond the cap: show the overflow.
+            let overflow = if report.total > report.links.len() {
+                format!(
+                    "<p>+{} more not shown.</p>",
+                    report.total - report.links.len()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "<h2 id=\"dead-links\">Dead links</h2>\n<p>{} dead link(s) found (scanned {date}).</p>\n<table><thead><tr><th>Target</th><th>Page</th><th>Kind</th></tr></thead><tbody>{rows}</tbody></table>{overflow}",
+                report.total,
+            )
+        })
+        .unwrap_or_default();
     let body = format!(
         r#"<section class="panel">
 <h2>Statistics</h2>
@@ -3300,6 +3414,7 @@ async fn vault_stats(
 {search_html}
 <h2>Wiki changes</h2>
 {changes_html}
+{dead_links_html}
 </section>
 "#,
         pages = pages,
@@ -3312,6 +3427,7 @@ async fn vault_stats(
         day_rows = day_rows,
         top_rows = top_rows,
         changes_html = changes_html,
+        dead_links_html = dead_links_html,
     );
     nav_page(&state, &claims, "Statistics", &body).await
 }
@@ -10103,7 +10219,7 @@ mod tests {
             "</head>",
             "<link rel=\"stylesheet\" href=\"theme/zoom.css\"><script src=\"theme/morinet.js\"></script></head>",
         );
-        let out = inject_vault_chrome(page.into_bytes(), true, "coal");
+        let out = inject_vault_chrome(page.into_bytes(), true, "coal", None);
         let body = String::from_utf8(out).unwrap();
         assert!(
             body.contains(r#"default_light_theme = "coal";"#)
@@ -11819,6 +11935,374 @@ mod tests {
                 .iter()
                 .any(|l| l.target == "missing-page" && l.kind == "missing"),
             "{report:?}"
+        );
+    }
+
+    // ---------- Phase 22 (plan 22-05): report surfaces (D-08, D-10, D-11) ----------
+
+    /// Hand-built D-10 report JSON for the stats-section + banner tests
+    /// (synthetic fixtures only — never the real data/ trees).
+    fn dl_report_json(total: usize, links: &[(&str, &str, &str)]) -> String {
+        let report = crate::dead_links::DeadLinkReport {
+            scanned_at: 1762400000, // pinned: 2025-11-06 (epoch_secs_to_utc_date)
+            total,
+            links: links
+                .iter()
+                .map(|(t, p, k)| crate::dead_links::DeadLink {
+                    target: (*t).to_string(),
+                    page: (*p).to_string(),
+                    kind: (*k).to_string(),
+                })
+                .collect(),
+        };
+        serde_json::to_string(&report).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stats_shows_dead_links_section() {
+        let (app, state) = test_router().await;
+        let json = dl_report_json(1, &[("nope", "index.md", "missing")]);
+        state
+            .store
+            .set_vault_dead_links("demo", &json)
+            .await
+            .unwrap();
+        let cookie = login_cookie(&app).await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            body.contains(r#"<h2 id="dead-links">Dead links</h2>"#),
+            "anchored heading: {body}"
+        );
+        assert!(body.contains("nope"), "target: {body}");
+        assert!(body.contains("missing"), "kind: {body}");
+        assert!(body.contains("1 dead link(s) found"), "true total: {body}");
+        assert!(body.contains("2025-11-06"), "scan date: {body}");
+    }
+
+    #[tokio::test]
+    async fn stats_dead_links_section_escapes_target() {
+        // T-22-23 stored-XSS gate: attacker-controlled vault content in the
+        // report must never reach the page as raw HTML.
+        let (app, state) = test_router().await;
+        let json = dl_report_json(1, &[("<script>alert(1)</script>", "index.md", "missing")]);
+        state
+            .store
+            .set_vault_dead_links("demo", &json)
+            .await
+            .unwrap();
+        let cookie = login_cookie(&app).await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(body.contains("&lt;script&gt;"), "escaped target: {body}");
+        assert!(
+            !body.contains("<script>alert(1)</script>"),
+            "raw payload leaked: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_dead_links_clean_state() {
+        let (app, state) = test_router().await;
+        let json = dl_report_json(0, &[]);
+        state
+            .store
+            .set_vault_dead_links("demo", &json)
+            .await
+            .unwrap();
+        let cookie = login_cookie(&app).await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            body.contains("No dead links found (scanned 2025-11-06)."),
+            "clean state: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_dead_links_absent_when_never_scanned() {
+        // T-22-24: NULL blob (never scanned) → the section is omitted
+        // entirely, and the page still renders.
+        let (app, _state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            !body.contains("Dead links"),
+            "no heading when never scanned: {body}"
+        );
+        assert!(body.contains("Statistics"), "page still renders: {body}");
+    }
+
+    #[tokio::test]
+    async fn stats_dead_links_unparseable_renders_nothing() {
+        // T-22-24: corrupt blob → defensive serde (the okf_line T-18-03
+        // pattern) — section omitted, never a panic, never a 500.
+        let (app, state) = test_router().await;
+        state
+            .store
+            .set_vault_dead_links("demo", "{not json at all")
+            .await
+            .unwrap();
+        let cookie = login_cookie(&app).await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            !body.contains("Dead links"),
+            "corrupt blob renders nothing: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_dead_links_overflow_note() {
+        // total keeps the TRUE count beyond the cap; the section shows
+        // "+{n} more not shown" when total > links.len().
+        let (app, state) = test_router().await;
+        let links: Vec<(String, String, String)> = (0..200)
+            .map(|i| {
+                (
+                    format!("dead-{i}"),
+                    "index.md".to_string(),
+                    "missing".to_string(),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str, &str)> = links
+            .iter()
+            .map(|(t, p, k)| (t.as_str(), p.as_str(), k.as_str()))
+            .collect();
+        let json = dl_report_json(250, &refs);
+        state
+            .store
+            .set_vault_dead_links("demo", &json)
+            .await
+            .unwrap();
+        let cookie = login_cookie(&app).await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            body.contains("250 dead link(s) found"),
+            "true total: {body}"
+        );
+        assert!(
+            body.contains("+50 more not shown."),
+            "overflow note: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sharee_stats_hide_dead_links() {
+        // T-22-27: the sharee early-return precedes the owner panel —
+        // structurally, a sharee can never reach the Dead links section.
+        let (app, state) = test_router().await;
+        seed_owner_and_shared_share(&state, "reader").await;
+        let json = dl_report_json(3, &[("secret-target", "index.md", "missing")]);
+        state
+            .store
+            .set_vault_dead_links("demo", &json)
+            .await
+            .unwrap();
+        state
+            .store
+            .log_access("pal@example.com", "demo", "web", "index.html")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "pal@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            !body.contains("Dead links"),
+            "no section for sharee: {body}"
+        );
+        assert!(
+            !body.contains("secret-target"),
+            "no target leak to sharee: {body}"
+        );
+    }
+
+    /// Seed a personal vault (the owner-gated banner audience) whose book
+    /// dir holds `page` as index.html, with an optional dead-links report.
+    async fn seed_banner_vault(
+        state: &SharedState,
+        slug: &str,
+        owner: &str,
+        page: &str,
+        report: Option<&str>,
+    ) {
+        state
+            .store
+            .create_user(owner, "pw", "reader")
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("morinet-dlb-{slug}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), page).unwrap();
+        state
+            .store
+            .create_personal_vault(owner, slug, "DL Banner", &dir)
+            .await
+            .unwrap();
+        if let Some(json) = report {
+            state.store.set_vault_dead_links(slug, json).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn vault_chrome_banner_inserted_after_body() {
+        let banner = dead_links_banner_html("demo", 3);
+        let page = MDBOOK_PAGE.to_string();
+        let with = inject_vault_chrome(page.clone().into_bytes(), false, "", Some(&banner));
+        let without = inject_vault_chrome(page.into_bytes(), false, "", None);
+        let with_s = String::from_utf8(with).unwrap();
+        let without_s = String::from_utf8(without).unwrap();
+        assert!(
+            with_s.contains(r#"<div id="morinet-dead-links""#),
+            "banner div: {with_s}"
+        );
+        assert!(
+            with_s.contains(r#"href="/vault/demo/stats#dead-links""#),
+            "anchor link: {with_s}"
+        );
+        assert!(with_s.contains("3 dead link(s)"), "total: {with_s}");
+        // Inserted immediately after the <body> opening tag.
+        let body_tag_end = with_s.find("<body>").unwrap() + "<body>".len();
+        assert!(
+            with_s[body_tag_end..].starts_with(r#"<div id="morinet-dead-links""#),
+            "banner sits right after <body>: {with_s}"
+        );
+        // None → byte-identical to the no-banner baseline.
+        assert_eq!(
+            with_s.replace(&banner, ""),
+            without_s,
+            "the banner is the only delta"
+        );
+    }
+
+    #[test]
+    fn vault_chrome_banner_survives_early_return() {
+        // Converted vault: the page already wires zoom.css + morinet.js, so
+        // the chrome pass skips — the banner pass is INDEPENDENT and must
+        // still run (mirrors display_options_runs_on_chrome_early_return_page).
+        let page = MDBOOK_PAGE.replace(
+            "</head>",
+            "<link rel=\"stylesheet\" href=\"theme/zoom.css\"><script src=\"theme/morinet.js\"></script></head>",
+        );
+        let banner = dead_links_banner_html("demo", 1);
+        let out = inject_vault_chrome(page.into_bytes(), false, "", Some(&banner));
+        let body = String::from_utf8(out).unwrap();
+        assert!(
+            body.contains("morinet-dead-links"),
+            "banner present despite chrome early-return: {body}"
+        );
+        assert!(
+            !body.contains("morinet-zoom"),
+            "chrome not injected twice: {body}"
+        );
+    }
+
+    #[test]
+    fn vault_chrome_banner_skipped_without_body_tag() {
+        // T-22-25: no <body> tag → skip the banner defensively, never panic.
+        let page = "<html><head><title>x</title></head></html>".to_string();
+        let banner = dead_links_banner_html("demo", 2);
+        let out = inject_vault_chrome(page.into_bytes(), false, "", Some(&banner));
+        let body = String::from_utf8(out).unwrap();
+        assert!(
+            !body.contains("morinet-dead-links"),
+            "no banner without <body>: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_chrome_banner_owner_sees() {
+        // e2e: a personal vault with a populated report (total > 0) shows
+        // the banner to its owner on /vault/{slug}/.
+        let (app, state) = test_router().await;
+        let json = dl_report_json(
+            2,
+            &[
+                ("gone", "index.md", "missing"),
+                ("bad/...", "a.md", "malformed"),
+            ],
+        );
+        seed_banner_vault(&state, "dlown", "own@example.com", MDBOOK_PAGE, Some(&json)).await;
+        let cookie = login_as(&app, "own@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/dlown/", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            body.contains("morinet-dead-links"),
+            "owner sees the banner: {body}"
+        );
+        assert!(
+            body.contains(r#"href="/vault/dlown/stats#dead-links""#),
+            "anchor link to the report: {body}"
+        );
+        assert!(body.contains("2 dead link(s)"), "total in banner: {body}");
+    }
+
+    #[tokio::test]
+    async fn vault_chrome_banner_reader_absent() {
+        // T-22-27: personal == false → the fetch is skipped entirely and the
+        // banner never renders (asserted via absence, not call counting).
+        let (app, state) = test_router().await;
+        let json = dl_report_json(2, &[("gone", "index.md", "missing")]);
+        seed_banner_vault(
+            &state,
+            "dlread",
+            "ownr@example.com",
+            MDBOOK_PAGE,
+            Some(&json),
+        )
+        .await;
+        state
+            .store
+            .create_user("palr@example.com", "pw", "reader")
+            .await
+            .unwrap();
+        state
+            .store
+            .share_vault("dlread", "palr@example.com", "reader")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "palr@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/dlread/", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            !body.contains("morinet-dead-links"),
+            "sharee must not see the banner: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_chrome_banner_clean_vault_absent() {
+        // total == 0 → the banner disappears on the next clean scan.
+        let (app, state) = test_router().await;
+        let json = dl_report_json(0, &[]);
+        seed_banner_vault(
+            &state,
+            "dlclean",
+            "ownc@example.com",
+            MDBOOK_PAGE,
+            Some(&json),
+        )
+        .await;
+        let cookie = login_as(&app, "ownc@example.com", "pw").await;
+        let res = req(app, "GET", "/vault/dlclean/", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(
+            !body.contains("morinet-dead-links"),
+            "clean report → no banner: {body}"
         );
     }
 
