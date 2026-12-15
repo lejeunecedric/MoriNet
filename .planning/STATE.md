@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v1.6
 milestone_name: Offline Reading & Polish
 status: ready_to_plan
-stopped_at: Phase 22 planned (5 plans, plan-checker PASS_WITH_NOTES, warnings fixed b7e53b8) — ready to execute
-last_updated: 2026-12-14T08:03:00.000Z
-last_activity: 2026-12-14 -- Phase 22 plan complete: 5 plans (waves 1→5 serial), plan-checker PASS, 5 warnings fixed (b7e53b8), VALIDATION.md not required; ready to execute
+stopped_at: Phase 22 implementation complete (5/5 waves @ 016f67a, 686 tests green, check.sh OK) — remaining: UAT + phase close
+last_updated: 2026-12-15T00:26:16.000Z
+last_activity: 2026-12-15 -- Phase 22 executed: 5/5 waves committed d550c2f→016f67a, 686 passed / 0 failed / 4 ignored, scripts/check.sh OK; remaining: UAT (criteria 1-4) + phase close
 progress:
   total_phases: 5
   completed_phases: 1
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-10-25)
 ## Current Position
 
 Phase: 22
-Plan: 5 plans (waves 1→5 serial), plan-checker passed, warnings fixed
-Status: Ready to execute
-Last activity: 2026-12-14
+Plan: 5/5 waves executed & committed (016f67a) — 686 tests green, check.sh OK
+Status: Implementation complete — UAT + phase close remaining
+Last activity: 2026-12-15
 
 ## Performance Metrics
 
@@ -97,9 +97,9 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-14
-Stopped at: Phase 22 planned (5 plans, checker passed, warnings fixed b7e53b8) — ready to execute-phase
-Resume file: —
+Last session: 2026-12-15
+Stopped at: Phase 22 implementation complete (5/5 waves @ 016f67a) — next: live UAT criteria 1-4 + phase close
+Resume file: .planning/phases/MORI-22-vault-ops/.continue-here.md
 
 ## Useful links
 
