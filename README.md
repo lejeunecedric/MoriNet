@@ -37,6 +37,8 @@ Main menu
 
 
 Architecture and design decisions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The repository's [current-features page](docs/morinet-docs/src/current-features.md)
+describes the 1.6.2 line; it is not included in the embedded documentation vault.
 
 ## Site branding
 
