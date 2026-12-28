@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.6
 milestone_name: Offline Reading & Polish
 status: ready_to_plan
-stopped_at: Phase 22 implementation complete (5/5 waves @ 016f67a, 686 tests green, check.sh OK) — remaining: UAT + phase close
-last_updated: 2026-12-15T00:26:16.000Z
-last_activity: 2026-12-15 -- Phase 22 executed: 5/5 waves committed d550c2f→016f67a, 686 passed / 0 failed / 4 ignored, scripts/check.sh OK; remaining: UAT (criteria 1-4) + phase close
+stopped_at: Phase 22 implemented on main and UAT completed on isolated local fixture; Phase 23 work exists locally but is unfinished and unpublished
+last_updated: 2026-12-28T00:00:00.000Z
+last_activity: 2026-12-28 -- Document 1.6.2 main, pending work and next steps; 1.5.0 remains latest GitHub release
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 3
   completed_plans: 3
-  percent: 0
+  percent: 20
 ---
 
 # Project State
@@ -21,14 +21,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-10-25)
 
 **Core value:** Load an Obsidian/llm-wiki vault and serve it instantly as a navigable, multi-user, secured mdBook site.
-**Current focus:** Phase 22 — vault ops
+**Current focus:** Phase 23 — offline visited-page cache; see [NEXT-STEPS.md](NEXT-STEPS.md).
 
 ## Current Position
 
-Phase: 22
-Plan: 5/5 waves executed & committed (016f67a) — 686 tests green, check.sh OK
-Status: Implementation complete — UAT + phase close remaining
-Last activity: 2026-12-15
+Phase: 23
+Plan: v7 exists in the separate local worktree, not yet published here; reconcile its partially implemented changes with current main before resuming.
+Status: Offline work unfinished and not shipped. Phase 22 code is on main; its local isolated UAT passed (15/15 core checks; historical 686 passed, 4 ignored, optional OKF validators absent), but its formal closure evidence has not yet been reconciled here.
+Last activity: 2026-12-28
 
 ## Performance Metrics
 
@@ -50,6 +50,8 @@ Last activity: 2026-12-15
 | 19. statistics-observability | — | Complete (v1.4, 2026-11-18) |
 | 20. okf-ecosystem-quick-wins | 6/6 | Complete (2026-11-20) — validators 0/0 + badge + viz.html in export; 611 tests green; review 5 findings fixed; verifier 5/5 |
 | 21. ui-polish | 3/3 | Complete (2026-11-22) — interactive OKF badge + Looks picker + Vault Edit realign; 623 tests green; review HIGH fixed (mdbook-theme double-fire); live browser UAT 4/4 (167d1df) |
+| 22. vault-ops | 5/5 | Implemented on main; isolated local UAT passed, optional OKF validators skipped |
+| 23. offline-visited-cache | — | Partially started in a separate local worktree; not shipped |
 
 ## Quick Tasks Completed
 
@@ -78,7 +80,8 @@ Full log in PROJECT.md (Key Decisions) and STATE-LOG.md (AD-1..AD-14, PRD-1..PRD
 
 ### Pending Todos
 
-None yet.
+- [ ] [Logo-based favicon](todos/pending/2026-12-27-favicon-logo.md).
+- [ ] [Impeccable configuration-page pass](todos/pending/2026-12-28-impeccable-configuration.md).
 
 ### Blockers/Concerns
 
@@ -97,9 +100,9 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-15
-Stopped at: Phase 22 implementation complete (5/5 waves @ 016f67a) — next: live UAT criteria 1-4 + phase close
-Resume file: .planning/phases/MORI-22-vault-ops/.continue-here.md
+Last update: 2026-12-28
+Stopped at: Phase 23 partially started locally and not shipped; reconcile with main before continuing.
+Resume file: .planning/NEXT-STEPS.md
 
 ## Useful links
 
@@ -109,7 +112,7 @@ Resume file: .planning/phases/MORI-22-vault-ops/.continue-here.md
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone
+- Resume Phase 23 per [NEXT-STEPS.md](NEXT-STEPS.md), preserving the existing local work.
 
 ## Deferred Items
 

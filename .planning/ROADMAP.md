@@ -15,7 +15,7 @@
 - ✅ **v1.2 Team Access** — Phases 15–17 — shipped 2026-11-06 (`v1.3.0`, live on holldemo) → full phase details: [milestones/v1.2-ROADMAP.md](milestones/v1.2-ROADMAP.md)
 - ✅ **v1.3 OKF Bundle Support** — Phase 18 (+18.1) — shipped 2026-11-06 (released as `v1.4.0`; issue #11 closed) → full phase details: [milestones/v1.3-ROADMAP.md](milestones/v1.3-ROADMAP.md)
 - ✅ **v1.4 Statistics & Observability** — Phases 19–20 — shipped 2026-11-20 (issue #10 closed) → full phase details: [milestones/v1.4-ROADMAP.md](milestones/v1.4-ROADMAP.md)
-- 🚧 **v1.6 Offline Reading & Polish** — Phases 21–25 — STARTED 2026-11-20 (absorbs GitHub issues #12–#19; released as 1.6.0 — milestone numbers now track release numbers, v1.5 being already used by the 1.5.0 release)
+- 🚧 **v1.6 Offline Reading & Polish** — Phases 21–25 — started 2026-11-20. The milestone remains incomplete: `main` is 1.6.2, while the latest published GitHub release is v1.5.0; offline reading is not shipped.
 
 ## Phases
 
@@ -46,8 +46,8 @@
 - [x] **Phase 19: statistics-observability** (completed 2026-11-18) - access logging on all surfaces (web/API/MCP), top viewed pages, MCP request↔response activity, top search keywords (issue #10)
 - [x] **Phase 20: okf-ecosystem-quick-wins** (completed 2026-11-20) - docs vault passes okflint + OKForest, conformance badge in README, viz.html shipped in bundle export
 - [x] **Phase 21: ui-polish** (completed 2026-11-22) - OKF badge click → conformance details (#16), "Looks" color schemes (#17), Vault Edit menu realign (#13)
-- [ ] **Phase 22: vault-ops** - per-vault auto-refresh schedule (#12), dead-link report at Refresh (#14)
-- [ ] **Phase 23: offline-visited-cache** - service-worker cache of visited reading pages/assets, non-reading routes never cached (#15A)
+- [ ] **Phase 22: vault-ops** - implementation on main and isolated local UAT passed; reconcile the local closure evidence before formal GSD closure (#12, partial #14)
+- [ ] **Phase 23: offline-visited-cache** - partially started in an unpublished local worktree, unfinished (#15A); see [NEXT-STEPS.md](NEXT-STEPS.md)
 - [ ] **Phase 24: offline-full-download** - save/download control: complete second-brain snapshot with progress, states, removal (#15B)
 - [ ] **Phase 25: docs-refresh-okf03** - docs vault covers v1.1–v1.5 features, OKF 0.3 packaging at 0/0 bar (#18), README current (#19)
 
@@ -129,8 +129,8 @@
 | 19. statistics-observability | v1.4 | 4/4 | Complete    | 2026-11-18 |
 | 20. okf-ecosystem-quick-wins | v1.4 | 6/6 | Complete    | 2026-11-20 |
 | 21. ui-polish | v1.6 | 3/3 | Complete    | 2026-11-22 |
-| 22. vault-ops | v1.6 | 0/? | Not started | — |
-| 23. offline-visited-cache | v1.6 | 0/? | Not started | — |
+| 22. vault-ops | v1.6 | 5/5 | Implemented on main; local UAT passed; formal closure evidence to reconcile | — |
+| 23. offline-visited-cache | v1.6 | — | Partially started locally; not shipped | — |
 | 24. offline-full-download | v1.6 | 0/? | Not started | — |
 | 25. docs-refresh-okf03 | v1.6 | 0/? | Not started | — |
 
@@ -155,6 +155,8 @@
 
 ### Phase 22: vault-ops
 
+**Status:** Implementation is on main. Isolated local UAT passed; the local closure record has not yet been reconciled into this checkout. The scanner only covers internal wikilinks and does not establish a fix for the exact markdown URL in #14.
+
 **Goal:** Vaults refresh themselves and tell the owner when links are broken.
 **Requirements:** OPS-01, OPS-02 (issues #12, #14)
 **Depends on:** Phase 13 (vault_changes convention)
@@ -166,6 +168,8 @@
 5. `scripts/check.sh` green.
 
 ### Phase 23: offline-visited-cache
+
+**Status:** Partially started in an unpublished local worktree; not shipped. Reconcile the existing work and migration history against main before continuing. See [NEXT-STEPS.md](NEXT-STEPS.md).
 
 **Goal:** Pages the reader already opened stay readable when the network drops.
 **Requirements:** OFFLINE-01, OFFLINE-03 (issue #15 part A)

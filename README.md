@@ -14,6 +14,9 @@ MoriNet hosts one or more **llm-wiki / Obsidian vaults** — plain markdown with
 - 📂 **Multi-vault** with groups, per-group quotas, and personal vaults — load your own from GitHub **or upload a local folder** from the browser
 - 🎛️ **Per-vault display options**: keep/hide sidebar page numbers, mdBook theme select (light/navy/rust/coal/ayu)
 - 📈 **Per-vault statistics**: top viewed pages, MCP activity (requests left, answers right), top search keywords, and a **Wiki changes** log of what each Refresh added/modified/removed
+- 🔁 **Per-vault auto-refresh**: optional scheduled refresh (value + unit) per vault
+- 🔗 **Dead-link report**: a static, read-only scan that runs locally with zero network I/O and lists missing vs malformed wikilink targets — it detects and reports, it does not correct URLs
+- 🎨 **Site branding** (admin-only, Settings > General): site name, logo, color palettes, and interface language (FR/EN/ES/DE) — translation is partial, not all pages are translated
 - 🔒 **Locked accounts** (e.g. a public demo login) can read but never add or modify vaults
 - 🔐 **Email + password auth** (HttpOnly signed cookies), `admin` / `reader` roles, invitations and password reset by email
 - 📡 **WebDAV** access — put a note, it goes live
@@ -116,7 +119,11 @@ morinet serve --config ./config.toml
 
 ## Status
 
-**v1.5.0 stable.** Release 1.5.0 ships **Statistics & Observability**: every vault read is counted on all surfaces (web, REST API, MCP), and the Statistics page answers "what did people read, ask, and find?" — top viewed pages, MCP request↔response activity, top search keywords, 90-day retention. Plus OKF ecosystem wins: the built-in docs vault passes **okflint** and **OKForest** with zero errors/warnings, and every OKF bundle export now ships the offline `viz.html` graph viewer.
+**Two tracks to distinguish:** the `main` branch code is at **1.6.2** (see `Cargo.toml`), while the latest **published** GitHub release is **[v1.5.0](https://github.com/lejeunecedric/MoriNet/releases/tag/v1.5.0)** — no 1.6.2 binary is published as a release asset yet. All published releases: [github.com/lejeunecedric/MoriNet/releases](https://github.com/lejeunecedric/MoriNet/releases).
+
+**On `main` (1.6.2, not yet published as a release):** Settings > General site branding (site name, logo, colors/palettes, interface language FR/EN/ES/DE — translation is partial, not all pages are translated) with concurrency protection on settings saves (a stale form returns a conflict); a per-vault **auto-refresh** schedule; and a **static dead-link scan** that runs locally with zero network I/O and reports missing vs malformed wikilink targets — detection and reporting only, no URL correction. The sign-in page remains generic (not branded), administration settings are reserved to the `admin` role, and **full/persistent offline reading of vaults is not implemented** (only the OKF export's `viz.html` graph viewer works offline).
+
+**Latest published release — [v1.5.0](https://github.com/lejeunecedric/MoriNet/releases/tag/v1.5.0):** ships **Statistics & Observability**: every vault read is counted on all surfaces (web, REST API, MCP), and the Statistics page answers "what did people read, ask, and find?" — top viewed pages, MCP request↔response activity, top search keywords, 90-day retention. Plus OKF ecosystem wins: the built-in docs vault passes **okflint** and **OKForest** with zero errors/warnings, and every OKF bundle export now ships the offline `viz.html` graph viewer.
 
 Earlier: v1.4.0 shipped "OKF Bundle Support": OKF conformance detection with a vault-page badge, one-click "Export OKF bundle" (zip, byte-identical sources), and concept metadata on `/api/v1` (`?meta=1`) plus `type`/`tags` filters on MCP `list_notes`/`search_notes` — see [OKF bundle support](#okf-bundle-support).
 
