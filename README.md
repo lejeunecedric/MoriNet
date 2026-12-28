@@ -35,6 +35,19 @@ Main menu
 
 Architecture and design decisions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Site branding
+
+Admins can customize the site identity at **Settings > General**:
+
+- Set a custom **site name** (1–80 chars, no control characters): it replaces the "MoriNet" text in the header brand and in the browser **tab title** on the home, account, and admin pages (`<site name> — Vaults`, `<site name> — Account`, …), HTML-escaped. With no name stored, it falls back to "MoriNet".
+- Choose a **global language** (FR / EN / ES / DE, default EN) for the interface chrome.
+- Upload a logo and choose its position (left/right). Saving without choosing a new file keeps the existing logo; with no logo set, the site name stays as plain text. Logos are really validated: PNG/JPEG/WebP only, max 512 KiB, width and height ≤ 4096 px, total pixels ≤ 16 million, with bounded decoding — oversized or malformed files are rejected.
+- Pick 3 hex colors (background, foreground, accent) via color pickers, or choose a **predefined palette** (Claire, Nuit, Forêt, Sable). With JavaScript enabled, choosing a palette fills the three pickers and **submits the form immediately** (including any logo file already selected), then the page reloads; a manual **Save** without JavaScript remains possible.
+- Colors are applied on the home page and the General settings page; the footer keeps a "powered by MoriNet" link to the GitHub project.
+- If another administrator saves changes after the General form was loaded, saving the stale form returns a conflict; reload the page before trying again. Legacy submissions without a revision are protected against overlapping saves, but cannot detect a form that became stale before submission.
+- During an upgrade, stop or drain all older MoriNet writers before enabling the new version: database triggers let the new version detect earlier legacy writes, but cannot prevent an old process from overwriting a newer save. An old server also rejects a form containing the new revision field. Back up the database before applying migrations; rolling back to an older binary may require restoring that backup.
+- Branding data is persisted in the instance's database. The route is admin-protected and its Origin check is based on `base_url` — a reverse proxy must preserve the configured public origin.
+
 ## OKF bundle support
 
 **OKF — Open Knowledge Format** is an open, vendor-neutral spec ([Google Cloud](https://github.com/GoogleCloudPlatform/open-knowledge-format), currently v0.2) that formalizes the llm-wiki / Obsidian pattern MoriNet already hosts. A **bundle** is a directory of markdown files — one **concept** per file, YAML frontmatter + free-form body, standard markdown links forming a traversable graph. "If you can `cat` a file, you can read OKF; if you can `git clone` a repo, you can ship it."

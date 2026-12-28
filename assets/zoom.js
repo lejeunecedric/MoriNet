@@ -1,9 +1,64 @@
+(function () {
 // Vault chrome for mdBook pages (REQ-NAV-003 + zoom).
 // The zoom widget is ported from oscbrain (oscbrain.hollitech.fr): it scales
 // the main content AND the sidebar in lockstep, so the layout stays aligned
 // instead of overlapping. The level is persisted in localStorage.
 // Both controls live in ONE fixed toolbar at the top right, below mdBook's
 // print button (see zoom.css: top 44px clears the print row).
+
+// Standalone i18n helper for the vault chrome. Reads the UI language from the
+// <meta name="morinet-ui-language"> tag injected by the server; anything
+// absent or outside the fr/es/de/en whitelist falls back to English. All
+// labels come from this fixed table — no page-supplied string is ever
+// interpolated into the DOM.
+function morinetLabels() {
+    var lang = "en";
+    var meta = document.querySelector('meta[name="morinet-ui-language"]');
+    if (meta) {
+        var v = (meta.getAttribute("content") || "").toLowerCase().trim();
+        if (v === "fr" || v === "es" || v === "de" || v === "en") lang = v;
+    }
+    var TABLE = {
+        en: {
+            zoomOut: "Zoom out",
+            zoomIn: "Zoom in",
+            resetZoom: "Reset zoom",
+            closeVaultBack: "Close this vault (back to My vaults)",
+            closeVault: "Close this vault",
+            closeVaultShort: "Close vault",
+            looks: "Looks"
+        },
+        fr: {
+            zoomOut: "Zoom arrière",
+            zoomIn: "Zoom avant",
+            resetZoom: "Réinitialiser le zoom",
+            closeVaultBack: "Fermer ce coffre (retour à My vaults)",
+            closeVault: "Fermer ce coffre",
+            closeVaultShort: "Fermer le coffre",
+            looks: "Apparence"
+        },
+        es: {
+            zoomOut: "Reducir zoom",
+            zoomIn: "Aumentar zoom",
+            resetZoom: "Restablecer zoom",
+            closeVaultBack: "Cerrar esta bóveda (volver a My vaults)",
+            closeVault: "Cerrar esta bóveda",
+            closeVaultShort: "Cerrar bóveda",
+            looks: "Apariencia"
+        },
+        de: {
+            zoomOut: "Zoom verkleinern",
+            zoomIn: "Zoom vergrößern",
+            resetZoom: "Zoom zurücksetzen",
+            closeVaultBack: "Diesen Tresor schließen (zurück zu My vaults)",
+            closeVault: "Diesen Tresor schließen",
+            closeVaultShort: "Tresor schließen",
+            looks: "Aussehen"
+        }
+    };
+    return TABLE[lang];
+}
+
 (function () {
     var MIN = 0.5, MAX = 3.0, STEP = 0.1;
     var KEY = "morinet-zoom";
@@ -45,24 +100,28 @@
     }
     function build() {
         if (document.getElementById("km-zoom-bar")) { apply(); return; }
+        var labels = morinetLabels();
         var bar = document.createElement("div");
         bar.id = "km-zoom-bar";
 
-        bar.appendChild(mk("&minus;", "Zoom out", function () { current = clamp(current - STEP); apply(); }));
+        bar.appendChild(mk("&minus;", labels.zoomOut, function () { current = clamp(current - STEP); apply(); }));
         var val = document.createElement("span");
         val.id = "km-zoom-val";
         bar.appendChild(val);
-        bar.appendChild(mk("&plus;", "Zoom in", function () { current = clamp(current + STEP); apply(); }));
-        bar.appendChild(mk("&#x21BA;", "Reset zoom", function () { current = 1; apply(); }, "km-zoom-reset"));
+        bar.appendChild(mk("&plus;", labels.zoomIn, function () { current = clamp(current + STEP); apply(); }));
+        bar.appendChild(mk("&#x21BA;", labels.resetZoom, function () { current = 1; apply(); }, "km-zoom-reset"));
 
         // "Close vault" — back to MoriNet's "My vaults" (the app root). This
         // is the bug fix: the old link pointed at the vault's own index.
         var close = document.createElement("a");
         close.id = "morinet-close-vault";
         close.href = "/";
-        close.title = "Close this vault (back to My vaults)";
-        close.setAttribute("aria-label", "Close this vault");
-        close.innerHTML = "&#x2715;&nbsp; Close vault";
+        close.title = labels.closeVaultBack;
+        close.setAttribute("aria-label", labels.closeVault);
+        // Icon stays a constant innerHTML; the translated text goes in as a
+        // plain text node so no label value is ever parsed as HTML.
+        close.innerHTML = "&#x2715;&nbsp;";
+        close.appendChild(document.createTextNode(labels.closeVaultShort));
         bar.appendChild(close);
 
         document.body.appendChild(bar);
@@ -122,13 +181,14 @@
     }
     function build() {
         if (document.getElementById("morinet-looks-light")) return;
+        var labels = morinetLabels();
         var popup = document.getElementById("mdbook-theme-list");
         if (!popup) return; // older/newer mdBook, or non-book page: stay silent
         var saved = null;
         try { saved = localStorage.getItem("mdbook-theme"); } catch (e) {}
         var frag = document.createDocumentFragment();
         var head = document.createElement("li");
-        head.textContent = "Looks";
+        head.textContent = labels.looks;
         // mdBook's own popup items carry role="none" on the <li> inside
         // ul[role="menu"]; match that so the menu's a11y tree stays clean.
         head.setAttribute("role", "none");
@@ -164,4 +224,5 @@
     } else {
         build();
     }
+})();
 })();

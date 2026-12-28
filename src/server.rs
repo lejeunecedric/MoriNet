@@ -19,7 +19,7 @@ use crate::browse;
 use crate::config::RuntimeConfig;
 use crate::email::{invitation_email, reset_email, EmailSender, InMemorySender, SmtpSender};
 use crate::session::{Claims, SessionCodec, DEFAULT_TTL_SECS};
-use crate::store::{AccessibleVault, Store};
+use crate::store::{AccessibleVault, SiteBranding, Store};
 use crate::webdav;
 
 /// Invitation links are valid 24h (REQ-EMAIL-005).
@@ -66,6 +66,77 @@ pub type SharedState = Arc<AppState>;
 
 /// Embedded stylesheet for all MoriNet app pages (login, index, admin).
 const STYLE_CSS: &str = include_str!("../assets/style.css");
+
+/// Apply a complete, validated site palette to every application page. The
+/// additional surfaces follow the configured background instead of the OS
+/// colour scheme, so a light palette cannot inherit dark cards (or vice versa).
+async fn site_stylesheet(State(state): State<SharedState>) -> Response {
+    let mut css = STYLE_CSS.to_owned();
+    if let Ok(Some(branding)) = state.store.get_site_branding().await {
+        let parse = |value: &Option<String>| -> Option<[u8; 3]> {
+            let value = value.as_deref().filter(|v| branding_color_valid(v))?;
+            Some([
+                u8::from_str_radix(&value[1..3], 16).ok()?,
+                u8::from_str_radix(&value[3..5], 16).ok()?,
+                u8::from_str_radix(&value[5..7], 16).ok()?,
+            ])
+        };
+        if let (Some(bg), Some(text), Some(accent)) = (
+            parse(&branding.background_color),
+            parse(&branding.foreground_color),
+            parse(&branding.accent_color),
+        ) {
+            let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+            let mix = |a: [u8; 3], b: [u8; 3], percent: u16| {
+                std::array::from_fn(|i| {
+                    ((u16::from(a[i]) * (100 - percent) + u16::from(b[i]) * percent + 50) / 100)
+                        as u8
+                })
+            };
+            let luminance = |c: [u8; 3]| {
+                let linear = |v: u8| {
+                    let v = f64::from(v) / 255.0;
+                    if v <= 0.04045 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+            };
+            let on_accent = if luminance(accent) > 0.179 {
+                "#000000"
+            } else {
+                "#ffffff"
+            };
+            let scheme = if luminance(bg) > 0.179 {
+                "light"
+            } else {
+                "dark"
+            };
+            let danger = if scheme == "light" {
+                "#c5221f"
+            } else {
+                "#f28b82"
+            };
+            css.push_str(&format!(
+                "\n:root,body.admin{{--bg:{};--text:{};--accent:{};--card:{};--card-2:{};--border:{};--muted:{};--accent-hover:{};--accent-soft:{};--link-color:{};--on-accent:{};--danger:{};color-scheme:{};}}\na,.menu-admin,.menu-edit{{color:var(--link-color)}}\n",
+                hex(bg), hex(text), hex(accent), hex(mix(bg, text, 3)),
+                hex(mix(bg, text, 6)), hex(mix(bg, text, 25)), hex(text),
+                hex(accent), hex(mix(bg, accent, 10)), hex(mix(accent, text, 30)),
+                on_accent, danger, scheme,
+            ));
+        }
+    }
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        css,
+    )
+        .into_response()
+}
 
 /// Public source repository, shown on the admin About page (REQ-ADMIN-007).
 const REPO_URL: &str = "https://github.com/lejeunecedric/MoriNet";
@@ -218,15 +289,8 @@ pub fn build_router_with_email(
             "/invite/{token}",
             get(invite_accept_form).post(invite_accept_submit),
         )
-        .route(
-            "/assets/style.css",
-            get(|| async {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    STYLE_CSS,
-                )
-            }),
-        )
+        .route("/assets/style.css", get(site_stylesheet))
+        .route("/assets/site-logo", get(site_logo))
         .with_state(state.clone());
 
     // Protected routes: vault index + per-slug vault serving.
@@ -269,6 +333,12 @@ pub fn build_router_with_email(
     // verifies the cookie itself since require_session is not in this chain).
     let admin = Router::new()
         .route("/admin", get(admin_dashboard))
+        .route(
+            "/admin/branding",
+            get(admin_branding)
+                .post(admin_branding_save)
+                .layer(axum::extract::DefaultBodyLimit::max(600 * 1024)),
+        )
         .route("/admin/about", get(admin_about))
         .route("/admin/users", get(admin_users))
         .route("/admin/users/invite", post(admin_invite))
@@ -617,9 +687,43 @@ fn epoch_secs_to_utc_date(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Fixed action labels per language, in display order:
+/// Edit, Refresh, Share, Statistics, Delete, Remove.
+/// Pure lookup — unknown or missing languages fall back to English.
+fn vault_action_labels(lang: &str) -> [&'static str; 6] {
+    match lang {
+        "fr" => [
+            "Modifier",
+            "Actualiser",
+            "Partager",
+            "Statistiques",
+            "Supprimer",
+            "Retirer",
+        ],
+        "es" => [
+            "Editar",
+            "Actualizar",
+            "Compartir",
+            "Estadísticas",
+            "Eliminar",
+            "Quitar",
+        ],
+        "de" => [
+            "Bearbeiten",
+            "Aktualisieren",
+            "Teilen",
+            "Statistiken",
+            "Löschen",
+            "Entfernen",
+        ],
+        _ => ["Edit", "Refresh", "Share", "Statistics", "Delete", "Remove"],
+    }
+}
+
 /// `can_share` is computed by the caller via `store.can_share` — it only
 /// matters for shared rows; owner rows always render the full action set.
-fn vault_row(a: &AccessibleVault, can_share: bool, okf_badge: &str) -> String {
+fn vault_row(a: &AccessibleVault, can_share: bool, okf_badge: &str, lang: &str) -> String {
+    let [edit, refresh, share, stats, delete, remove] = vault_action_labels(lang);
     let slug = html_escape(&a.vault.slug);
     let name = html_escape(&a.vault.name);
     // Shared rows carry no role tag — the action set already encodes the
@@ -636,7 +740,7 @@ fn vault_row(a: &AccessibleVault, can_share: bool, okf_badge: &str) -> String {
         // quota slot). Quiet styling on Delete — the accent stays on the one
         // primary action per row.
         actions.push_str(&format!(
-            r#"<a class="btn-ghost" href="/vault/{s}/edit">Edit</a><form method="post" action="/vaults/{s}/refresh"><button type="submit" class="btn-ghost">Refresh</button></form><a class="btn-ghost" href="/vault/{s}/share">Share</a><a class="btn-ghost" href="/vault/{s}/stats">Statistics</a><form method="post" action="/vaults/{s}/delete" onsubmit="return confirm('Remove this vault from your collection?')"><button type="submit" class="btn-quiet">Delete</button></form>"#,
+            r#"<a class="btn-ghost" href="/vault/{s}/edit">{edit}</a><form method="post" action="/vaults/{s}/refresh"><button type="submit" class="btn-ghost">{refresh}</button></form><a class="btn-ghost" href="/vault/{s}/share">{share}</a><a class="btn-ghost" href="/vault/{s}/stats">{stats}</a><form method="post" action="/vaults/{s}/delete" onsubmit="return confirm('Remove this vault from your collection?')"><button type="submit" class="btn-quiet">{delete}</button></form>"#,
             s = slug,
         ));
     } else {
@@ -645,23 +749,23 @@ fn vault_row(a: &AccessibleVault, can_share: bool, okf_badge: &str) -> String {
         // always, and "Remove" (hide from my view) only for direct shares.
         if a.role == "write" {
             actions.push_str(&format!(
-                r#"<form method="post" action="/vaults/{s}/refresh"><button type="submit" class="btn-ghost">Refresh</button></form>"#,
+                r#"<form method="post" action="/vaults/{s}/refresh"><button type="submit" class="btn-ghost">{refresh}</button></form>"#,
                 s = slug,
             ));
         }
         if can_share {
             actions.push_str(&format!(
-                r#"<a class="btn-ghost" href="/vault/{s}/share">Share</a>"#,
+                r#"<a class="btn-ghost" href="/vault/{s}/share">{share}</a>"#,
                 s = slug,
             ));
         }
         actions.push_str(&format!(
-            r#"<a class="btn-ghost" href="/vault/{s}/stats">Statistics</a>"#,
+            r#"<a class="btn-ghost" href="/vault/{s}/stats">{stats}</a>"#,
             s = slug,
         ));
         if a.direct_share {
             actions.push_str(&format!(
-                r#"<form method="post" action="/vault/{s}/share/hide"><button type="submit" class="btn-quiet">Remove</button></form>"#,
+                r#"<form method="post" action="/vault/{s}/share/hide"><button type="submit" class="btn-quiet">{remove}</button></form>"#,
                 s = slug,
             ));
         }
@@ -679,6 +783,15 @@ fn vault_row(a: &AccessibleVault, can_share: bool, okf_badge: &str) -> String {
 /// The vault cockpit (10.1-02): three panels — My vaults, Shared with me,
 /// Load a vault. Both lists render through `vault_row` (structural parity).
 async fn index(State(state): State<SharedState>, Extension(claims): Extension<Claims>) -> Response {
+    let lang = state
+        .store
+        .get_site_branding()
+        .await
+        .ok()
+        .flatten()
+        .map(|b| b.site_language)
+        .filter(|l| matches!(l.as_str(), "en" | "fr" | "es" | "de"))
+        .unwrap_or_else(|| "en".to_string());
     // The listing uses the group + share model (plan 01): own personal vaults
     // plus everything reached through groups or direct email shares.
     let accessible = state
@@ -699,7 +812,7 @@ async fn index(State(state): State<SharedState>, Extension(claims): Extension<Cl
                     .flatten()
                     .as_deref(),
             );
-            own_items.push_str(&vault_row(a, false, &badge));
+            own_items.push_str(&vault_row(a, false, &badge, &lang));
             own_items.push('\n');
         } else {
             // Per-row gate for the Share button (owner | admin | sharee with
@@ -718,7 +831,7 @@ async fn index(State(state): State<SharedState>, Extension(claims): Extension<Cl
                     .flatten()
                     .as_deref(),
             );
-            shared_items.push_str(&vault_row(a, can_share, &badge));
+            shared_items.push_str(&vault_row(a, can_share, &badge, &lang));
             shared_items.push('\n');
         }
     }
@@ -736,27 +849,85 @@ async fn index(State(state): State<SharedState>, Extension(claims): Extension<Cl
     } else {
         ""
     };
+    // Accueil branding: each stored color overrides its CSS variable only
+    // when it passes `branding_color_valid`. A DB error, a missing row, or
+    // no valid color at all yields no <style> fragment — the current look
+    // stays unchanged. No unvalidated value is ever interpolated.
+    let branding_style = match state.store.get_site_branding().await {
+        Ok(Some(b)) => {
+            let mut vars = String::new();
+            for (name, value) in [
+                ("--bg", b.background_color.as_deref()),
+                ("--text", b.foreground_color.as_deref()),
+                ("--accent", b.accent_color.as_deref()),
+            ] {
+                if let Some(c) = value.filter(|c| branding_color_valid(c)) {
+                    vars.push_str(&format!("{name}:{c};"));
+                }
+            }
+            if vars.is_empty() {
+                String::new()
+            } else {
+                format!("<style>:root{{{vars}}}</style>")
+            }
+        }
+        _ => String::new(),
+    };
     // The shared header carries the admin menu (role=admin only) — no extra
     // admin link here. The "Load a vault" panel is always rendered: it is how
     // a user with no vault yet (e.g. the demo account) loads one (REQ-VLT-005).
+    // TDD GREEN (branding_site_name_roundtrip): the <title> carries the
+    // stored site_name, HTML-escaped; a missing row, a DB error, or an
+    // empty name falls back to the "MoriNet" literal.
+    let site_name = state
+        .store
+        .get_site_branding()
+        .await
+        .ok()
+        .flatten()
+        .map(|b| b.site_name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "MoriNet".to_string());
+    let site_name = html_escape(&site_name);
+    let (vaults, my_vaults, shared_with_me, load_a_vault) = match lang.as_str() {
+        "fr" => (
+            "Coffres",
+            "Mes coffres",
+            "Partagés avec moi",
+            "Charger un coffre",
+        ),
+        "es" => (
+            "Bóvedas",
+            "Mis bóvedas",
+            "Compartidos conmigo",
+            "Cargar una bóveda",
+        ),
+        "de" => (
+            "Tresore",
+            "Meine Tresore",
+            "Mit mir geteilt",
+            "Tresor laden",
+        ),
+        _ => ("Vaults", "My vaults", "Shared with me", "Load a vault"),
+    };
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>MoriNet — Vaults</title>
-<link rel="stylesheet" href="/assets/style.css"></head>
+<html lang="{lang}">
+<head><meta charset="utf-8"><title>{site_name} — Vaults</title>
+<link rel="stylesheet" href="/assets/style.css">{branding}</head>
 <body>
   {header}
-  <h1>Vaults</h1>
+  <h1>{vaults}</h1>
   <section class="panel">
-<h2>My vaults</h2>
+<h2>{my_vaults}</h2>
 {own}
 </section>
 <section class="panel">
-<h2>Shared with me</h2>
+<h2>{shared_with_me}</h2>
 {shared}
 </section>
 <section class="panel">
-<h2>Load a vault</h2>
+<h2>{load_a_vault}</h2>
 <form method="post" action="/vaults/create" class="stacked">
   <div class="field"><label for="lv-name">Name</label><input id="lv-name" type="text" name="name" placeholder="e.g. My Wiki"></div>
   <div class="field field-wide"><label for="lv-url">GitHub URL</label><input id="lv-url" type="url" name="url" required placeholder="https://github.com/owner/repo"></div>
@@ -767,6 +938,7 @@ async fn index(State(state): State<SharedState>, Extension(claims): Extension<Cl
 <div id="upload-status"></div>
 {autofill}{upload}{locked}
 </section>
+<footer class="site-footer">powered by <a href="https://github.com/lejeunecedric/MoriNet">MoriNet</a></footer>
 </body>
 </html>"#,
         header = account_menu(&state, &claims).await,
@@ -775,6 +947,7 @@ async fn index(State(state): State<SharedState>, Extension(claims): Extension<Cl
         autofill = AUTOFILL_NAME_JS,
         upload = LOCAL_UPLOAD_JS,
         locked = locked_script,
+        branding = branding_style,
     );
     Html(html).into_response()
 }
@@ -800,6 +973,13 @@ async fn vault_file(
 /// raw-string const — no interpolation (pitfall #25, T-12-12).
 const PAGE_NUMBERS_OVERRIDE: &str =
     r#"<style>.chapter-item a > strong[aria-hidden="true"]{display:inline;}</style>"#;
+
+/// Compat tranche (legacy chrome i18n): shim localizing the OLD MoriNet
+/// controls in converted vaults whose pages still reference the previously
+/// generated `theme/morinet.js`. Inlined at serve time via include_str!
+/// (no disk writes); the original script tag is never modified or
+/// neutralized.
+const LEGACY_CHROME_I18N_JS: &str = include_str!("../assets/legacy-chrome-i18n.js");
 
 /// The two inline-theme literals present in EVERY built mdBook page (D-10),
 /// verified verbatim on a real built book. Exact-match replace only.
@@ -854,7 +1034,9 @@ fn dead_links_banner_html(slug: &str, total: usize) -> String {
 /// Close vault). Converted vaults already wire `theme/zoom.css` +
 /// `theme/morinet.js` via mdBook's `additional-css`/`additional-js`; native
 /// mdBook vaults have no `theme/` files at all, so inline the chrome assets
-/// at serve time. Pages that already reference the chrome get nothing extra.
+/// at serve time. Pages that already reference the chrome get nothing extra,
+/// except converted pages referencing `morinet.js`, which get the
+/// legacy-chrome i18n shim (compat tranche) just before `</body>`.
 ///
 /// Three distinct passes (D-08, CONTEXT pitfall; Phase 22 D-11): PASS 1
 /// injects the chrome (skipped for converted pages that already wire it —
@@ -886,6 +1068,11 @@ fn inject_vault_chrome(
             out.push_str(&html[pos..]);
             html = out;
         }
+    } else if html.contains("morinet.js") {
+        if let Some(pos) = html.rfind("</body>") {
+            let shim = format!("<script>{LEGACY_CHROME_I18N_JS}</script>");
+            html.insert_str(pos, &shim);
+        }
     }
     // BANNER pass — Phase 22 (D-11): INDEPENDENT of the chrome pass, so it
     // runs on ALL vault HTML pages including converted pages that hit the
@@ -906,6 +1093,49 @@ fn inject_vault_chrome(
     html.into_bytes()
 }
 
+/// GSD tranche "langue chrome vault": pure helper stamping the site UI
+/// language into vault HTML so the injected chrome can localize
+/// client-side. Whitelists fr/es/de/en, anything else falls back to "en".
+/// Inserts `<meta name="morinet-ui-language" content="{code}">` immediately
+/// after the first real `<head...>` opening tag (the `<head` literal must be
+/// followed immediately by `>` or ASCII whitespace, so `<header>`/`<headache>`
+/// never match); non-UTF-8 payloads or pages
+/// without a `<head>` tag are returned byte-identical. Never touches the
+/// book's own `lang` attribute.
+fn inject_vault_ui_language(bytes: Vec<u8>, lang: &str) -> Vec<u8> {
+    let code = match lang {
+        "fr" | "es" | "de" | "en" => lang,
+        _ => "en",
+    };
+    let Ok(html) = std::str::from_utf8(&bytes) else {
+        return bytes; // not UTF-8: leave binary/odd payloads alone
+    };
+    let mut search_from = 0;
+    let head_start = loop {
+        let Some(rel) = html[search_from..].find("<head") else {
+            return bytes; // no real <head> tag: nothing to attach the meta to
+        };
+        let start = search_from + rel;
+        let after = start + "<head".len();
+        match html[after..].chars().next() {
+            Some(c) if c == '>' || c.is_ascii_whitespace() => break start,
+            // `<header>`, `<headache>`, bare `<head` at EOF: not a <head> tag.
+            _ => search_from = after,
+        }
+    };
+    let Some(gt) = html[head_start..].find('>') else {
+        return bytes; // malformed <head without '>': defensive no-op
+    };
+    let insert_at = head_start + gt + 1;
+    let mut out = String::with_capacity(html.len() + 64);
+    out.push_str(&html[..insert_at]);
+    out.push_str("<meta name=\"morinet-ui-language\" content=\"");
+    out.push_str(code);
+    out.push_str("\">");
+    out.push_str(&html[insert_at..]);
+    out.into_bytes()
+}
+
 async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str) -> Response {
     // Access gate (REQ-VAULT-004): admin, owner of a personal vault, or a group
     // grant. Reading only needs read; writing (WebDAV PUT) needs write.
@@ -917,6 +1147,17 @@ async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str)
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
+
+    // Site UI language for the vault chrome (GSD tranche langue): singleton
+    // branding, fallback "en"; the helper re-whitelists defensively.
+    let ui_lang = state
+        .store
+        .get_site_branding()
+        .await
+        .ok()
+        .flatten()
+        .map(|b| b.site_language)
+        .unwrap_or_else(|| "en".to_string());
 
     // Resolve book dir for this slug, from the same model that granted access.
     let accessible = state
@@ -970,11 +1211,14 @@ async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str)
                     log_web_access(state, email, slug, rel);
                     (
                         [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                        inject_vault_chrome(
-                            bytes,
-                            vault.vault.keep_page_numbers,
-                            &vault.vault.theme,
-                            dead_links_banner,
+                        inject_vault_ui_language(
+                            inject_vault_chrome(
+                                bytes,
+                                vault.vault.keep_page_numbers,
+                                &vault.vault.theme,
+                                dead_links_banner,
+                            ),
+                            &ui_lang,
                         ),
                     )
                         .into_response()
@@ -987,14 +1231,17 @@ async fn serve_vault_file(state: &AppState, email: &str, slug: &str, rest: &str)
                 log_web_access(state, email, slug, rel);
                 let ct = content_type(rel);
                 let body = if ct.starts_with("text/html") {
-                    inject_vault_chrome(
-                        bytes,
-                        vault.vault.keep_page_numbers,
-                        &vault.vault.theme,
-                        dead_links_banner,
+                    inject_vault_ui_language(
+                        inject_vault_chrome(
+                            bytes,
+                            vault.vault.keep_page_numbers,
+                            &vault.vault.theme,
+                            dead_links_banner,
+                        ),
+                        &ui_lang,
                     )
                 } else {
-                    bytes // non-HTML: no chrome, no banner
+                    bytes // non-HTML: no chrome, no banner, no language meta
                 };
                 ([(axum::http::header::CONTENT_TYPE, ct)], body).into_response()
             }
@@ -1345,12 +1592,6 @@ async fn account_menu(state: &SharedState, claims: &Claims) -> String {
     // ONE header control: the account menu carries the Admin entry too. The
     // section links live in the tab bar on admin pages — a separate Admin pill
     // next to a menu that says "admin" read as two admin buttons (clutter).
-    let admin_entry = if is_admin {
-        r#"<hr class="menu-sep">
-        <a class="menu-link menu-admin" href="/admin">&#9881; Settings</a>"#
-    } else {
-        ""
-    };
     // First letter of the display name for the avatar chip.
     let initial = label
         .chars()
@@ -1367,23 +1608,76 @@ async fn account_menu(state: &SharedState, claims: &Claims) -> String {
     } else {
         String::new()
     };
+    // GSD bandeau branding: a stored logo replaces the text+mark only when
+    // logo_data/logo_mime are both present AND the sniffed type
+    // (branding_image_type) confirms the stored mime. A DB error, a missing
+    // row, or a mime mismatch keeps the exact existing fallback. The stored
+    // site_name replaces the "MoriNet" literal in the fallback text and the
+    // logo alt, always through html_escape (XSS); an empty name falls back
+    // to "MoriNet". logo_position is only compared for equality, never
+    // rendered.
+    let branding = state.store.get_site_branding().await.ok().flatten();
+    let (settings_label, edit_label, logout_label) =
+        match branding.as_ref().map(|b| b.site_language.as_str()) {
+            Some("fr") => ("Paramètres", "Modifier le nom affiché", "Déconnexion"),
+            Some("es") => ("Ajustes", "Editar nombre visible", "Cerrar sesión"),
+            Some("de") => ("Einstellungen", "Anzeigenamen bearbeiten", "Abmelden"),
+            _ => ("Settings", "Edit display name", "Log out"),
+        };
+    let admin_entry = if is_admin {
+        format!(
+            r#"<hr class="menu-sep"><a class="menu-link menu-admin" href="/admin">&#9881; {settings_label}</a>"#
+        )
+    } else {
+        String::new()
+    };
+    let (brand_inner, header_class) = match branding.as_ref() {
+        Some(b) => {
+            let logo_ok = match (&b.logo_data, &b.logo_mime) {
+                (Some(bytes), Some(mime)) => branding_image_type(bytes) == Some(mime.as_str()),
+                _ => false,
+            };
+            let site_name = if b.site_name.trim().is_empty() {
+                "MoriNet".to_string()
+            } else {
+                html_escape(&b.site_name)
+            };
+            let inner = if logo_ok {
+                format!(r#"<img src="/assets/site-logo" alt="{site_name}" class="site-logo">"#)
+            } else {
+                format!(r#"<span class="brand-mark">&#9638;</span> {site_name}"#)
+            };
+            let class = if b.logo_position == "right" {
+                " brand-right"
+            } else {
+                ""
+            };
+            (inner, class)
+        }
+        None => (
+            r#"<span class="brand-mark">&#9638;</span> MoriNet"#.to_string(),
+            "",
+        ),
+    };
     format!(
-        r#"<header class="mori-nav">
-  <a class="brand" href="/"><span class="brand-mark">&#9638;</span> MoriNet</a>
+        r#"<header class="mori-nav{header_class}">
+  <a class="brand" href="/">{brand_inner}</a>
   <nav>
     <details class="menu">
       <summary class="menu-btn"><span class="avatar">{initial}</span> {label} <span class="caret">&#9662;</span></summary>
       <div class="menu-body">
-        <a class="menu-identity" href="/account"><strong>{label}</strong>{email_line}<span class="menu-edit">&#9998; Edit display name</span></a>
+        <a class="menu-identity" href="/account"><strong>{label}</strong>{email_line}<span class="menu-edit">&#9998; {edit_label}</span></a>
         {admin_entry}
         <hr class="menu-sep">
-        <form method="post" action="/logout"><button type="submit" class="btn-ghost">Log out</button></form>
+        <form method="post" action="/logout"><button type="submit" class="btn-ghost">{logout_label}</button></form>
       </div>
     </details>
   </nav>
 </header>
 {menu_js}"#,
         admin_entry = admin_entry,
+        brand_inner = brand_inner,
+        header_class = header_class,
         initial = html_escape(&initial),
         label = html_escape(&label),
         email_line = email_line,
@@ -1472,10 +1766,22 @@ async fn account_html(state: &SharedState, claims: &Claims, banner: Option<&str>
         ),
         None => String::new(),
     };
+    // Same <title> branding as index/admin_page: stored site_name escaped,
+    // "MoriNet" on missing row, DB error, or empty name.
+    let site_name = state
+        .store
+        .get_site_branding()
+        .await
+        .ok()
+        .flatten()
+        .map(|b| b.site_name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "MoriNet".to_string());
+    let site_name = html_escape(&site_name);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>MoriNet — Account</title>
+<head><meta charset="utf-8"><title>{site_name} — Account</title>
 <link rel="stylesheet" href="/assets/style.css"></head>
 <body>
   {header}
@@ -1564,8 +1870,66 @@ async fn set_account_name(
     Redirect::to("/").into_response()
 }
 
+fn admin_menu_labels(lang: &str) -> [&'static str; 7] {
+    match lang {
+        "fr" => [
+            "Général",
+            "Utilisateurs",
+            "Groupes",
+            "Coffres",
+            "À propos",
+            "Paramètres",
+            "Quitter les paramètres",
+        ],
+        "es" => [
+            "General",
+            "Usuarios",
+            "Grupos",
+            "Bóvedas",
+            "Acerca de",
+            "Ajustes",
+            "Salir de ajustes",
+        ],
+        "de" => [
+            "Allgemein",
+            "Benutzer",
+            "Gruppen",
+            "Tresore",
+            "Über",
+            "Einstellungen",
+            "Einstellungen verlassen",
+        ],
+        _ => [
+            "General",
+            "Users",
+            "Groups",
+            "Vaults",
+            "About",
+            "Settings",
+            "Exit Settings",
+        ],
+    }
+}
+
 async fn admin_page(state: &SharedState, claims: &Claims, title: &str, body: String) -> Response {
     let header = account_menu(state, claims).await;
+    let branding = state.store.get_site_branding().await.ok().flatten();
+    // <title> branding: stored site_name escaped, "MoriNet" on missing
+    // row, DB error, or empty name (branding_site_name_roundtrip).
+    let site_name = branding
+        .as_ref()
+        .map(|b| b.site_name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "MoriNet".to_string());
+    let site_name = html_escape(&site_name);
+    // Interface language: stored value validated against en/fr/es/de,
+    // "en" on missing row, DB error, or unsupported value.
+    let lang = branding
+        .as_ref()
+        .map(|b| b.site_language.as_str())
+        .filter(|l| matches!(*l, "en" | "fr" | "es" | "de"))
+        .unwrap_or("en");
+    let labels = admin_menu_labels(lang);
     // Mark the current section in the pill nav ("Vault permissions" → Vaults).
     let active = |pill: &str| {
         if title == pill || title.starts_with(pill.trim_end_matches('s')) {
@@ -1574,24 +1938,70 @@ async fn admin_page(state: &SharedState, claims: &Claims, title: &str, body: Str
             ""
         }
     };
+    // General page only: reflect saved palette immediately after reload via an
+    // inline <style> fragment placed after the stylesheet link. Each DB value
+    // is interpolated only if it individually passes branding_color_valid;
+    // otherwise the fragment stays empty and the stylesheet defaults apply.
+    let palette_css = if title == "General" {
+        let mut decls = String::new();
+        if let Some(b) = branding.as_ref() {
+            if let Some(c) = b
+                .background_color
+                .as_deref()
+                .filter(|c| branding_color_valid(c))
+            {
+                decls.push_str(&format!("--bg:{c};"));
+            }
+            if let Some(c) = b
+                .foreground_color
+                .as_deref()
+                .filter(|c| branding_color_valid(c))
+            {
+                decls.push_str(&format!("--text:{c};"));
+            }
+            if let Some(c) = b
+                .accent_color
+                .as_deref()
+                .filter(|c| branding_color_valid(c))
+            {
+                decls.push_str(&format!("--accent:{c};"));
+            }
+        }
+        if decls.is_empty() {
+            String::new()
+        } else {
+            format!("<style>body.admin{{{decls}}}</style>")
+        }
+    } else {
+        String::new()
+    };
     Html(format!(
         r#"<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>MoriNet — {title}</title>
-<link rel="stylesheet" href="/assets/style.css"></head>
-<body>
+<html lang="{lang}">
+<head><meta charset="utf-8"><title>{site_name} — {title}</title>
+<link rel="stylesheet" href="/assets/style.css">{palette_css}</head>
+<body class="admin">
   {header}
-  <h1 class="page-title">Settings</h1>
-  <p class="settings-exit"><a href="/">Exit Settings</a></p>
-  <nav class="subnav"><a{users} href="/admin/users">Users</a><a{groups} href="/admin/groups">Groups</a><a{vaults} href="/admin/vaults">Vaults</a><a{about} href="/admin/about">About</a></nav>
+  <h1 class="page-title">{settings_label}</h1>
+  <p class="settings-exit"><a href="/">{exit_label}</a></p>
+  <nav class="subnav"><a{general} href="/admin/branding">{l_general}</a><a{users} href="/admin/users">{l_users}</a><a{groups} href="/admin/groups">{l_groups}</a><a{vaults} href="/admin/vaults">{l_vaults}</a><a{about} href="/admin/about">{l_about}</a></nav>
   <h2>{title}</h2>
   {body}
 </body>
 </html>"#,
+        general = active("General"),
+        palette_css = palette_css,
         users = active("Users"),
         groups = active("Groups"),
         vaults = active("Vaults"),
         about = active("About"),
+        l_general = labels[0],
+        l_users = labels[1],
+        l_groups = labels[2],
+        l_vaults = labels[3],
+        l_about = labels[4],
+        settings_label = labels[5],
+        exit_label = labels[6],
     ))
     .into_response()
 }
@@ -1610,6 +2020,619 @@ async fn admin_about(
         repo = REPO_URL
     );
     admin_page(&state, &claims, "About", body).await
+}
+
+/// Maximum accepted size for a branding image upload: strictly 512 KiB.
+const BRANDING_IMAGE_MAX_BYTES: usize = 512 * 1024;
+
+/// Pure format check for branding color values (used by the future
+/// branding save endpoint). Accepts exactly `#` followed by 6 ASCII hex
+/// digits (0-9, a-f, A-F) — nothing more, nothing less.
+/// This only validates the *format*; it says nothing about contrast or
+/// accessibility of the chosen colors.
+fn branding_color_valid(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 7 && b[0] == b'#' && b[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Decode an allowlisted logo with explicit dimension and allocation limits.
+fn branding_image_decodes(bytes: &[u8]) -> bool {
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let Ok(probe) = reader() else { return false };
+    if !matches!(
+        probe.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+    ) {
+        return false;
+    }
+    let Ok((width, height)) = probe.into_dimensions() else {
+        return false;
+    };
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || u64::from(width) * u64::from(height) > 16_000_000
+    {
+        return false;
+    }
+    let Ok(mut decoder) = reader() else {
+        return false;
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    decoder.limits(limits);
+    decoder.decode().is_ok()
+}
+
+/// Detect an allowlisted MIME type from the bounded input's signature.
+/// Signature detection alone does not establish that the image decodes.
+fn branding_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() > BRANDING_IMAGE_MAX_BYTES {
+        return None;
+    }
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// `GET /admin/branding` — branding settings form pre-filled from the stored
+/// singleton (logo upload + colors). When no row exists, defaults are used:
+/// position `left`, colors `#f4f5f7` / `#1c1e21` / `#0b57d0`. When a row
+/// exists, each stored color is used only if it passes [`branding_color_valid`],
+/// otherwise the default fallback applies; the position is `right` only when
+/// stored as `right`, `left` otherwise. A DB read error is a generic 500.
+async fn admin_branding(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+) -> Response {
+    const DEFAULT_BG: &str = "#f4f5f7";
+    const DEFAULT_FG: &str = "#1c1e21";
+    const DEFAULT_ACCENT: &str = "#0b57d0";
+
+    let branding = match state.store.get_site_branding().await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    };
+
+    let (position, bg, fg, accent) = match branding.as_ref() {
+        Some(b) => {
+            let pos = if b.logo_position == "right" {
+                "right"
+            } else {
+                "left"
+            };
+            let bg = b
+                .background_color
+                .as_deref()
+                .filter(|c| branding_color_valid(c))
+                .unwrap_or(DEFAULT_BG);
+            let fg = b
+                .foreground_color
+                .as_deref()
+                .filter(|c| branding_color_valid(c))
+                .unwrap_or(DEFAULT_FG);
+            let accent = b
+                .accent_color
+                .as_deref()
+                .filter(|c| branding_color_valid(c))
+                .unwrap_or(DEFAULT_ACCENT);
+            (pos, bg, fg, accent)
+        }
+        None => ("left", DEFAULT_BG, DEFAULT_FG, DEFAULT_ACCENT),
+    };
+
+    let left_selected = if position == "left" { " selected" } else { "" };
+    let right_selected = if position == "right" { " selected" } else { "" };
+    let lang = branding
+        .as_ref()
+        .map(|b| b.site_language.as_str())
+        .unwrap_or("en");
+    let lang = match lang {
+        "fr" | "es" | "de" => lang,
+        _ => "en",
+    };
+    let lbl_general = admin_menu_labels(lang)[0];
+    let lang_en_selected = if lang == "en" { " selected" } else { "" };
+    let lang_fr_selected = if lang == "fr" { " selected" } else { "" };
+    let lang_es_selected = if lang == "es" { " selected" } else { "" };
+    let lang_de_selected = if lang == "de" { " selected" } else { "" };
+    let (lbl_site_name, lbl_logo, lbl_logo_position, lbl_site_language, lbl_save) = match lang {
+        "fr" => (
+            "Nom du site",
+            "Logo",
+            "Position du logo",
+            "Langue du site",
+            "Enregistrer",
+        ),
+        "es" => (
+            "Nombre del sitio",
+            "Logo",
+            "Posición del logo",
+            "Idioma del sitio",
+            "Guardar",
+        ),
+        "de" => (
+            "Seitenname",
+            "Logo",
+            "Logo-Position",
+            "Sprache der Website",
+            "Speichern",
+        ),
+        _ => (
+            "Site name",
+            "Logo",
+            "Logo position",
+            "Site language",
+            "Save",
+        ),
+    };
+    let (
+        lbl_left,
+        lbl_right,
+        lbl_preset,
+        lbl_custom,
+        lbl_claire,
+        lbl_nuit,
+        lbl_foret,
+        lbl_sable,
+        lbl_bg,
+        lbl_fg,
+        lbl_accent,
+    ) = match lang {
+        "fr" => (
+            "Gauche",
+            "Droite",
+            "Palette prédéfinie",
+            "Personnalisé",
+            "Claire",
+            "Nuit",
+            "Forêt",
+            "Sable",
+            "Couleur de fond",
+            "Couleur de premier plan",
+            "Couleur d'accent",
+        ),
+        "es" => (
+            "Izquierda",
+            "Derecha",
+            "Paleta predefinida",
+            "Personalizado",
+            "Clara",
+            "Noche",
+            "Bosque",
+            "Arena",
+            "Color de fondo",
+            "Color de primer plano",
+            "Color de acento",
+        ),
+        "de" => (
+            "Links",
+            "Rechts",
+            "Vordefinierte Palette",
+            "Benutzerdefiniert",
+            "Hell",
+            "Nacht",
+            "Wald",
+            "Sand",
+            "Hintergrundfarbe",
+            "Vordergrundfarbe",
+            "Akzentfarbe",
+        ),
+        _ => (
+            "Left",
+            "Right",
+            "Preset palette",
+            "Custom",
+            "Light",
+            "Night",
+            "Forest",
+            "Sand",
+            "Background color",
+            "Foreground color",
+            "Accent color",
+        ),
+    };
+    let (lbl_intro, lbl_no_file, lbl_palette_hint) = match lang {
+        "fr" => (
+            "Personnalisation du logo et des couleurs.",
+            "Aucun fichier sélectionné conserve le logo existant.",
+            "Choisir une palette remplit les trois couleurs ci-dessous puis enregistre immédiatement le formulaire complet : tous les champs (nom, langue, position) et le fichier logo sélectionné seront enregistrés tels quels. Sans JavaScript, remplissez les couleurs à la main puis cliquez sur Enregistrer.",
+        ),
+        "es" => (
+            "Personalización del logo y de los colores.",
+            "Ningún archivo seleccionado conserva el logo existente.",
+            "Elegir una paleta rellena los tres colores de abajo y guarda inmediatamente el formulario completo: todos los campos (nombre, idioma, posición) y el archivo de logo seleccionado se guardarán tal cual. Sin JavaScript, rellene los colores a mano y luego haga clic en Guardar.",
+        ),
+        "de" => (
+            "Anpassung des Logos und der Farben.",
+            "Ohne ausgewählte Datei bleibt das vorhandene Logo erhalten.",
+            "Die Auswahl einer Palette füllt die drei Farben unten aus und speichert sofort das gesamte Formular: Alle Felder (Name, Sprache, Position) und die ausgewählte Logo-Datei werden unverändert gespeichert. Ohne JavaScript tragen Sie die Farben von Hand ein und klicken dann auf Speichern.",
+        ),
+        _ => (
+            "Customize the logo and colors.",
+            "No file selected keeps the existing logo.",
+            "Choosing a preset fills in the three colors below and immediately saves the complete form: all fields (name, language, position) and the selected logo file will be saved as is. Without JavaScript, fill in the colors manually then click Save.",
+        ),
+    };
+    let site_name = html_escape(
+        branding
+            .as_ref()
+            .map(|b| b.site_name.as_str())
+            .unwrap_or("MoriNet"),
+    );
+    let revision = branding.as_ref().map_or(0, |b| b.revision);
+
+    let body = format!(
+        r##"<h3>{lbl_general}</h3>
+<p>{lbl_intro}</p>
+<form id="branding-form" enctype="multipart/form-data" method="post" action="/admin/branding">
+<input type="hidden" name="revision" value="{revision}">
+  <p><label>{lbl_site_name} : <input type="text" name="site_name" maxlength="80" required value="{site_name}"></label></p>
+  <p><label>{lbl_logo} : <input type="file" name="logo" accept="image/png,image/jpeg,image/webp"></label></p>
+  <p><em>{lbl_no_file}</em></p>
+  <p><label>{lbl_logo_position} :
+    <select name="logo_position">
+      <option value="left"{left_selected}>{lbl_left}</option>
+      <option value="right"{right_selected}>{lbl_right}</option>
+    </select>
+  </label></p>
+  <p><label>{lbl_site_language} :
+    <select name="site_language">
+      <option value="en"{lang_en_selected}>English</option>
+      <option value="fr"{lang_fr_selected}>Français</option>
+      <option value="es"{lang_es_selected}>Español</option>
+      <option value="de"{lang_de_selected}>Deutsch</option>
+    </select>
+  </label></p>
+  <p><label>{lbl_preset} :
+    <select id="branding-preset">
+      <option value="">{lbl_custom}</option>
+      <option value="claire" data-bg="#ffffff" data-fg="#1c1e21" data-accent="#0b57d0">{lbl_claire}</option>
+      <option value="nuit" data-bg="#12141a" data-fg="#e8eaed" data-accent="#8ab4f8">{lbl_nuit}</option>
+      <option value="foret" data-bg="#eef4ea" data-fg="#1b2e1f" data-accent="#2e7d32">{lbl_foret}</option>
+      <option value="sable" data-bg="#f5efe0" data-fg="#3a2f1d" data-accent="#b26a00">{lbl_sable}</option>
+    </select>
+  </label></p>
+  <p><em>{lbl_palette_hint}</em></p>
+  <p><label>{lbl_bg} : <input type="color" name="background_color" value="{bg}"></label></p>
+  <p><label>{lbl_fg} : <input type="color" name="foreground_color" value="{fg}"></label></p>
+  <p><label>{lbl_accent} : <input type="color" name="accent_color" value="{accent}"></label></p>
+  <p><button type="submit">{lbl_save}</button></p>
+</form>
+<script>
+(function () {{
+  var sel = document.getElementById('branding-preset');
+  var form = document.getElementById('branding-form');
+  if (!sel || !form) {{ return; }}
+  var submitting = false;
+  form.addEventListener('invalid', function () {{ submitting = false; }}, true);
+  sel.addEventListener('change', function () {{
+    var opt = sel.options[sel.selectedIndex];
+    if (!opt) {{ return; }}
+    var bg = opt.getAttribute('data-bg');
+    var fg = opt.getAttribute('data-fg');
+    var accent = opt.getAttribute('data-accent');
+    if (!bg || !fg || !accent) {{ return; }}
+    if (submitting) {{ return; }}
+    var bgInput = document.querySelector('input[name="background_color"]');
+    var fgInput = document.querySelector('input[name="foreground_color"]');
+    var accentInput = document.querySelector('input[name="accent_color"]');
+    if (bgInput) {{ bgInput.value = bg; }}
+    if (fgInput) {{ fgInput.value = fg; }}
+    if (accentInput) {{ accentInput.value = accent; }}
+    submitting = true;
+    if (typeof form.requestSubmit === 'function') {{
+      form.requestSubmit();
+    }} else {{
+      submitting = false;
+    }}
+  }});
+}})();
+</script>"##,
+        left_selected = left_selected,
+        right_selected = right_selected,
+        lang_en_selected = lang_en_selected,
+        lang_fr_selected = lang_fr_selected,
+        lang_es_selected = lang_es_selected,
+        lang_de_selected = lang_de_selected,
+        site_name = site_name,
+        bg = bg,
+        fg = fg,
+        accent = accent,
+        lbl_site_name = lbl_site_name,
+        lbl_logo = lbl_logo,
+        lbl_logo_position = lbl_logo_position,
+        lbl_site_language = lbl_site_language,
+        lbl_save = lbl_save,
+        lbl_left = lbl_left,
+        lbl_right = lbl_right,
+        lbl_preset = lbl_preset,
+        lbl_custom = lbl_custom,
+        lbl_claire = lbl_claire,
+        lbl_nuit = lbl_nuit,
+        lbl_foret = lbl_foret,
+        lbl_sable = lbl_sable,
+        lbl_bg = lbl_bg,
+        lbl_fg = lbl_fg,
+        lbl_accent = lbl_accent,
+    );
+    admin_page(&state, &claims, "General", body).await
+}
+
+fn branding_origin_allowed(h: &HeaderMap, base: &str) -> bool {
+    let mut values = h.get_all(axum::http::header::ORIGIN).iter();
+    let raw = match values.next().and_then(|v| v.to_str().ok()) {
+        Some(v) => v,
+        None => return false,
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let candidate = match openidconnect::url::Url::parse(raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let expected = match openidconnect::url::Url::parse(base) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !matches!(candidate.scheme(), "http" | "https")
+        || !matches!(expected.scheme(), "http" | "https")
+        || !candidate.username().is_empty()
+        || candidate.password().is_some()
+        || candidate.path() != "/"
+        || candidate.query().is_some()
+        || candidate.fragment().is_some()
+    {
+        return false;
+    }
+    raw == candidate.origin().ascii_serialization() && candidate.origin() == expected.origin()
+}
+
+// POST /admin/branding — save the branding singleton (site name, language,
+// logo, position, colors). Origin gate and demo-account lock refuse 403 before
+// any multipart read. Unknown, duplicate or missing fields, a bad
+// site_name/language/position/color, or an oversized/unrecognized logo refuse
+// 400 with no write. Success upserts via save_site_branding and redirects 303
+// to /admin/branding.
+async fn admin_branding_save(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    headers: HeaderMap,
+    mut mp: axum::extract::Multipart,
+) -> Response {
+    if !branding_origin_allowed(&headers, &state.cfg.base_url) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if is_locked(&state, &claims.email).await {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+
+    let bad = |msg: &'static str| (StatusCode::BAD_REQUEST, msg).into_response();
+    let mut site_name: Option<String> = None;
+    let mut logo: Option<Vec<u8>> = None;
+    let mut logo_position: Option<String> = None;
+    let mut background_color: Option<String> = None;
+    let mut foreground_color: Option<String> = None;
+    let mut accent_color: Option<String> = None;
+    let mut site_language: Option<String> = None;
+    let mut revision: Option<String> = None;
+
+    loop {
+        let field = match mp.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => return bad("could not read the multipart body"),
+        };
+        let name = field.name().unwrap_or("").to_string();
+        let duplicate = match name.as_str() {
+            "site_name" => site_name.is_some(),
+            "logo" => logo.is_some(),
+            "logo_position" => logo_position.is_some(),
+            "background_color" => background_color.is_some(),
+            "foreground_color" => foreground_color.is_some(),
+            "accent_color" => accent_color.is_some(),
+            "site_language" => site_language.is_some(),
+            "revision" => revision.is_some(),
+            _ => return bad("unknown field"),
+        };
+        if duplicate {
+            return bad("duplicate field");
+        }
+        if name == "logo" {
+            match field.bytes().await {
+                Ok(b) => logo = Some(b.to_vec()),
+                Err(_) => return bad("could not read the logo file"),
+            }
+        } else {
+            match field.text().await {
+                Ok(v) => match name.as_str() {
+                    "site_name" => site_name = Some(v),
+                    "logo_position" => logo_position = Some(v),
+                    "background_color" => background_color = Some(v),
+                    "foreground_color" => foreground_color = Some(v),
+                    "accent_color" => accent_color = Some(v),
+                    "site_language" => site_language = Some(v),
+                    "revision" => revision = Some(v),
+                    _ => unreachable!("accepted names are matched above"),
+                },
+                Err(_) => return bad("could not read the field"),
+            }
+        }
+    }
+
+    // Optional site_name: when present it is trimmed, then must be 1..=80
+    // chars with no control character, else 400 before any write. When
+    // absent the stored name is kept (resolved after reading the old row).
+    let site_name = match site_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let len = trimmed.chars().count();
+            if len == 0 || len > 80 || trimmed.chars().any(|c| c.is_control()) {
+                return bad("site_name must be 1 to 80 chars, no control characters");
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    // Optional site_language: when present it must be exactly one of
+    // en/fr/es/de (no trim, no coercion), else 400 before any write. When
+    // absent the stored language is kept (resolved after reading the old row).
+    let site_language = match site_language {
+        Some(raw) => {
+            if raw != "en" && raw != "fr" && raw != "es" && raw != "de" {
+                return bad("site_language must be one of en, fr, es, de");
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+
+    let revision = match revision {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value >= 0 => Some(value),
+            _ => return bad("invalid revision"),
+        },
+        None => None,
+    };
+
+    let (logo_bytes, position, bg, fg, accent) = match (
+        logo,
+        logo_position,
+        background_color,
+        foreground_color,
+        accent_color,
+    ) {
+        (Some(l), Some(p), Some(b), Some(f), Some(a)) => (l, p, b, f, a),
+        _ => return bad("missing field"),
+    };
+    if position != "left" && position != "right" {
+        return bad("logo_position must be exactly left or right");
+    }
+    if !branding_color_valid(&bg) || !branding_color_valid(&fg) || !branding_color_valid(&accent) {
+        return bad("colors must be # followed by 6 hex digits");
+    }
+
+    // Read the current row BEFORE deciding the logo: an empty upload keeps
+    // the existing one. No row yet => defaults (position left, colors None,
+    // no logo). A read error is a generic 500, never a panic.
+    let old = match state.store.get_site_branding().await {
+        Ok(Some(b)) => b,
+        Ok(None) => SiteBranding {
+            logo_position: "left".to_string(),
+            ..Default::default()
+        },
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    };
+    let expected_revision = revision.unwrap_or(old.revision);
+    if expected_revision != old.revision {
+        return (
+            StatusCode::CONFLICT,
+            "settings changed; reload and try again",
+        )
+            .into_response();
+    }
+
+    // Absent site_name keeps the stored one; with no row yet the Default
+    // above yields "MoriNet".
+    let site_name = site_name.unwrap_or(old.site_name);
+    let site_language = site_language.unwrap_or(old.site_language);
+
+    let (logo_data, logo_mime) = if logo_bytes.is_empty() {
+        (old.logo_data, old.logo_mime)
+    } else {
+        // branding_image_type also rejects anything over 512 KiB; only the
+        // deduced Content-Type is stored, never a client-supplied one.
+        match branding_image_type(&logo_bytes) {
+            Some(mime) if branding_image_decodes(&logo_bytes) => {
+                (Some(logo_bytes), Some(mime.to_string()))
+            }
+            _ => return bad("invalid logo image (png, jpeg or webp, <= 512 KiB)"),
+        }
+    };
+
+    let branding = SiteBranding {
+        revision: expected_revision,
+        site_name,
+        site_language,
+        logo_data,
+        logo_mime,
+        logo_position: position,
+        background_color: Some(bg),
+        foreground_color: Some(fg),
+        accent_color: Some(accent),
+    };
+    match state
+        .store
+        .save_site_branding_if_revision(&branding, expected_revision)
+        .await
+    {
+        Ok(true) => Redirect::to("/admin/branding").into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            "settings changed; reload and try again",
+        )
+            .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response(),
+    }
+}
+
+/// `GET /assets/site-logo` — PUBLIC route (no session) serving the stored
+/// site logo bytes. A DB read error is a generic 500. Anything else that is
+/// not servable is 404: no branding row, no logo, empty bytes, bytes whose
+/// sniffed type ([`branding_image_type`]) is unrecognized, or a sniffed
+/// type that differs from the stored MIME / a stored MIME outside the
+/// png/jpeg/webp whitelist. The served Content-Type is always the
+/// whitelist-deduced one, never a raw stored or client-supplied string;
+/// `X-Content-Type-Options: nosniff`, `Content-Disposition: inline` and
+/// `Cache-Control: no-store` are set on every 200.
+async fn site_logo(State(state): State<SharedState>) -> Response {
+    const MIME_WHITELIST: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
+
+    let branding = match state.store.get_site_branding().await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    };
+    let branding = match branding {
+        Some(b) => b,
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let (bytes, stored_mime) = match (branding.logo_data, branding.logo_mime) {
+        (Some(d), Some(m)) if !d.is_empty() => (d, m),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let sniffed = match branding_image_type(&bytes) {
+        Some(m) => m,
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if sniffed != stored_mime || !MIME_WHITELIST.contains(&stored_mime.as_str()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, sniffed)
+        .header("x-content-type-options", "nosniff")
+        .header(CONTENT_DISPOSITION, "inline")
+        .header("cache-control", "no-store")
+        .body(axum::body::Body::from(bytes))
+        .unwrap()
 }
 
 async fn admin_dashboard(
@@ -10148,6 +11171,97 @@ mod tests {
 "#;
 
     #[test]
+    fn ui_language_meta_inserted_right_after_head_opening_tag() {
+        let out = inject_vault_ui_language(MDBOOK_PAGE.as_bytes().to_vec(), "fr");
+        let html = String::from_utf8(out).unwrap();
+        assert!(
+            html.contains("<head><meta name=\"morinet-ui-language\" content=\"fr\"><script>"),
+            "meta inserted immediately after <head>: {html}"
+        );
+        // The book's own lang attribute is never touched.
+        assert!(html.contains("<html class=\"light no-js\" dir=\"ltr\" lang=\"en\">"));
+    }
+
+    #[test]
+    fn ui_language_head_with_attributes() {
+        let page = "<html><head lang=\"en\"><title>t</title></head><body></body></html>";
+        let out = inject_vault_ui_language(page.as_bytes().to_vec(), "de");
+        let html = String::from_utf8(out).unwrap();
+        assert!(
+            html.contains(
+                "<head lang=\"en\"><meta name=\"morinet-ui-language\" content=\"de\"><title>"
+            ),
+            "meta inserted after the full <head...> opening tag: {html}"
+        );
+    }
+
+    #[test]
+    fn ui_language_unknown_lang_falls_back_to_en() {
+        for lang in ["it", "", "FR", "en-US"] {
+            let out = inject_vault_ui_language(MDBOOK_PAGE.as_bytes().to_vec(), lang);
+            let html = String::from_utf8(out).unwrap();
+            assert!(
+                html.contains("<meta name=\"morinet-ui-language\" content=\"en\">"),
+                "lang {lang:?} whitelisted to en: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn ui_language_non_utf8_bytes_unchanged() {
+        let bytes = vec![0xFF, 0xFE, 0x00, b'<', b'h', b'e', b'a', b'd', b'>'];
+        let out = inject_vault_ui_language(bytes.clone(), "fr");
+        assert_eq!(out, bytes, "non-UTF-8 payload returned byte-identical");
+    }
+
+    #[test]
+    fn ui_language_no_head_tag_unchanged() {
+        // Non-HTML payload (e.g. a CSS/JS/text file served through the html
+        // path defensively) and HTML without <head> both pass through.
+        for payload in [
+            "body { color: red; }".as_bytes().to_vec(),
+            "<html><body>no head</body></html>".as_bytes().to_vec(),
+        ] {
+            let out = inject_vault_ui_language(payload.clone(), "es");
+            assert_eq!(out, payload, "no <head> tag: byte-identical");
+        }
+    }
+
+    #[test]
+    fn ui_language_header_is_not_head() {
+        // `<header>` (and other `<head*` literals) must not match: no real
+        // <head> tag means the payload passes through byte-identical.
+        for payload in [
+            "<html><header><h1>t</h1></header><body></body></html>"
+                .as_bytes()
+                .to_vec(),
+            "<html><headache></headache><body></body></html>"
+                .as_bytes()
+                .to_vec(),
+            "<html><head".as_bytes().to_vec(), // bare `<head` at EOF
+        ] {
+            let out = inject_vault_ui_language(payload.clone(), "fr");
+            assert_eq!(out, payload, "no real <head> tag: byte-identical");
+        }
+    }
+
+    #[test]
+    fn ui_language_header_before_real_head_inserts_at_real_head() {
+        let page =
+            "<html><header><h1>t</h1></header><head><title>t</title></head><body></body></html>";
+        let out = inject_vault_ui_language(page.as_bytes().to_vec(), "fr");
+        let html = String::from_utf8(out).unwrap();
+        assert!(
+            html.contains("<head><meta name=\"morinet-ui-language\" content=\"fr\"><title>"),
+            "meta inserted at the real <head>, not the <header>: {html}"
+        );
+        assert!(
+            html.contains("<header><h1>t</h1></header><head>"),
+            "<header> left untouched: {html}"
+        );
+    }
+
+    #[test]
     fn display_options_theme_rewrite_applied() {
         let mut html = MDBOOK_PAGE.to_string();
         apply_vault_display_options(&mut html, false, "coal");
@@ -12221,6 +13335,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_chrome_injected_only_on_converted_html() {
+        // Distinctive first-line comment of assets/legacy-chrome-i18n.js
+        // (LEGACY_CHROME_I18N_JS) — literal sentinel, not the const, so the
+        // test pins the shim file's actual content.
+        const SHIM_SENTINEL: &str =
+            "Localize MoriNet controls in books containing an older generated morinet.js.";
+
+        // Converted vault: the page already references theme/morinet.js, so
+        // PASS 1 skips the chrome but inlines the legacy i18n shim just
+        // before </body>; the original script tag is never modified.
+        let converted = MDBOOK_PAGE.replace(
+            "</head>",
+            "<script src=\"theme/morinet.js\"></script></head>",
+        );
+        let out = inject_vault_chrome(converted.into_bytes(), false, "light", None);
+        let body = String::from_utf8(out).unwrap();
+        assert!(
+            body.contains(SHIM_SENTINEL),
+            "legacy i18n shim inlined on converted page: {body}"
+        );
+        assert!(
+            body.contains("<script src=\"theme/morinet.js\"></script>"),
+            "original morinet.js script tag preserved: {body}"
+        );
+        let shim_pos = body.find(SHIM_SENTINEL).unwrap();
+        let body_pos = body.rfind("</body>").unwrap();
+        assert!(shim_pos < body_pos, "shim injected before </body>: {body}");
+
+        // Native vault: no theme/ references at all → the chrome
+        // (zoom.css + morinet.js) is inlined, but NO legacy shim.
+        let native = "<html><head><title>native</title></head><body><p>hi</p></body></html>";
+        let out = inject_vault_chrome(native.as_bytes().to_vec(), false, "light", None);
+        let body = String::from_utf8(out).unwrap();
+        assert!(
+            !body.contains(SHIM_SENTINEL),
+            "no legacy shim on native page: {body}"
+        );
+        assert!(
+            body.contains("#km-zoom-bar"),
+            "zoom.css inlined on native page: {body}"
+        );
+    }
+
     #[tokio::test]
     async fn vault_chrome_banner_owner_sees() {
         // e2e: a personal vault with a populated report (total > 0) shows
@@ -12716,5 +13874,827 @@ mod tests {
         let res = req(app, "GET", "/vault/demo/stats", cookie_hdr(&cookie), None).await;
         assert_eq!(res.status(), StatusCode::OK);
         assert!(body_text(res).await.contains("okf-export.zip"));
+    }
+
+    #[test]
+    fn branding_color_valid_accepts_hash_plus_six_hex_digits() {
+        assert!(branding_color_valid("#000000"));
+        assert!(branding_color_valid("#ffffff"));
+        assert!(branding_color_valid("#1a2B3c"));
+        assert!(branding_color_valid("#ABCDEF"));
+        assert!(branding_color_valid("#123abc"));
+    }
+
+    #[test]
+    fn branding_color_valid_rejects_malformed_values() {
+        assert!(!branding_color_valid(""));
+        assert!(!branding_color_valid("#"));
+        assert!(!branding_color_valid("123456")); // missing '#'
+        assert!(!branding_color_valid("#12345")); // too short
+        assert!(!branding_color_valid("#1234567")); // too long
+        assert!(!branding_color_valid("#12 456")); // space inside
+        assert!(!branding_color_valid("#12345g")); // non-hex digit
+        assert!(!branding_color_valid("#12345G")); // 'G' is not hex
+        assert!(!branding_color_valid(" #123456")); // leading space
+        assert!(!branding_color_valid("#123456\n")); // trailing newline
+        assert!(!branding_color_valid("#１２３４５６")); // full-width digits
+    }
+
+    #[test]
+    fn branding_image_type_recognizes_png_jpeg_webp_signatures() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        assert_eq!(branding_image_type(&png), Some("image/png"));
+
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        assert_eq!(branding_image_type(&jpeg), Some("image/jpeg"));
+
+        // RIFF....WEBP: bytes 4..8 are the chunk size and are ignored.
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        assert_eq!(branding_image_type(webp), Some("image/webp"));
+    }
+
+    #[test]
+    fn branding_image_type_rejects_other_formats_truncated_and_oversize() {
+        // GIF and BMP signatures are not accepted.
+        assert_eq!(branding_image_type(b"GIF89a\x01\x00\x01\x00"), None);
+        assert_eq!(branding_image_type(b"BM\x00\x00\x00\x00"), None);
+        // SVG is text: signature sniffing must never accept it.
+        assert_eq!(
+            branding_image_type(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            None
+        );
+        // Empty input and truncated signatures.
+        assert_eq!(branding_image_type(&[]), None);
+        assert_eq!(branding_image_type(&[0x89, b'P', b'N', b'G']), None);
+        assert_eq!(branding_image_type(&[0xFF, 0xD8]), None);
+        assert_eq!(branding_image_type(b"RIFF\x00\x00\x00\x00WAVE"), None); // RIFF but not WEBP
+                                                                            // Strictly over 512 KiB is rejected, even with a valid PNG signature.
+        let mut big = vec![0u8; BRANDING_IMAGE_MAX_BYTES + 1];
+        big[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(branding_image_type(&big), None);
+        // Exactly 512 KiB with a valid signature is still accepted.
+        let mut exact = vec![0u8; BRANDING_IMAGE_MAX_BYTES];
+        exact[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(branding_image_type(&exact), Some("image/png"));
+    }
+
+    // ── Phase 22: admin branding route integration tests ──────────────────
+
+    /// Multipart headers for `POST /admin/branding`: session cookie, multipart
+    /// content type and the Origin gate header.
+    fn branding_headers(cookie: &str, boundary: &str, origin: &str) -> HeaderMap {
+        let mut h = multipart_headers(cookie, boundary);
+        h.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+        h
+    }
+
+    /// Synthetic 1x1 transparent PNG (signature + IHDR + IDAT + IEND).
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, // RGBA + CRC
+        0x00, 0x00, 0x00, 0x0B, b'I', b'D', b'A', b'T', // IDAT
+        0x78, 0x9C, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7A, 0x5E, 0xAB,
+        0x3F, // IDAT CRC
+        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82, // IEND
+    ];
+
+    #[test]
+    fn branding_image_decode_rejects_corruption() {
+        // The valid reference image decodes.
+        assert!(branding_image_decodes(PNG_1X1));
+
+        // Truncated to the first 33 bytes: signature + IHDR only, no IDAT/IEND.
+        assert!(!branding_image_decodes(&PNG_1X1[..33]));
+
+        // One byte flipped inside the IDAT zlib stream (offset 41, the zlib
+        // CMF byte 0x78): the zlib header check fails, so decoding must fail.
+        let mut corrupted = PNG_1X1.to_vec();
+        corrupted[41] ^= 0xFF;
+        assert!(!branding_image_decodes(&corrupted));
+
+        // SVG is not a decodable raster format for this gate.
+        assert!(!branding_image_decodes(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        ));
+    }
+
+    #[test]
+    fn branding_image_decode_checks_dimensions() {
+        use image::ImageEncoder as _;
+
+        fn encode(width: u32, height: u32, color: image::ExtendedColorType, len: usize) -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::codecs::png::PngEncoder::new(&mut buf)
+                .write_image(&vec![0u8; len], width, height, color)
+                .expect("encode PNG");
+            buf.into_inner()
+        }
+
+        // A valid encoder-produced PNG decodes.
+        let ok = encode(3, 2, image::ExtendedColorType::Rgba8, 3 * 2 * 4);
+        assert!(branding_image_decodes(&ok));
+
+        // Width over the 4096 limit.
+        let wide = encode(4097, 1, image::ExtendedColorType::Rgba8, 4097 * 4);
+        assert!(!branding_image_decodes(&wide));
+
+        // Height over the 4096 limit.
+        let tall = encode(1, 4097, image::ExtendedColorType::Rgba8, 4097 * 4);
+        assert!(!branding_image_decodes(&tall));
+
+        // Pixel count over the 16_000_000 cap (4096 x 4000 grayscale).
+        let huge = encode(4096, 4000, image::ExtendedColorType::L8, 4096 * 4000);
+        assert!(!branding_image_decodes(&huge));
+    }
+
+    #[tokio::test]
+    async fn branding_invalid_revision_does_not_mutate() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+        let initial = SiteBranding {
+            site_name: "Original".into(),
+            logo_position: "left".into(),
+            ..Default::default()
+        };
+        state.store.save_site_branding(&initial).await.unwrap();
+        for revisions in [
+            vec![b"-1".as_slice()],
+            vec![b"9223372036854775808".as_slice()],
+            vec![b"1".as_slice(), b"1".as_slice()],
+        ] {
+            let mut fields: Vec<(&str, Option<&str>, &[u8])> = vec![
+                ("site_name", None, b"Changed"),
+                ("logo", None, b""),
+                ("logo_position", None, b"left"),
+                ("background_color", None, b"#ffffff"),
+                ("foreground_color", None, b"#1c1e21"),
+                ("accent_color", None, b"#0b57d0"),
+            ];
+            fields.extend(revisions.into_iter().map(|value| ("revision", None, value)));
+            let response = req(
+                app.clone(),
+                "POST",
+                "/admin/branding",
+                branding_headers(&cookie, "bnd", "http://localhost:8080"),
+                Some(Body::from(multipart_body("bnd", &fields))),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let saved = state.store.get_site_branding().await.unwrap().unwrap();
+            assert_eq!(saved.site_name, "Original");
+            assert_eq!(saved.revision, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn branding_stale_form_cannot_overwrite_saved_settings() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+        let initial_page = req(
+            app.clone(),
+            "GET",
+            "/admin/branding",
+            cookie_hdr(&cookie),
+            None,
+        )
+        .await;
+        assert!(body_text(initial_page)
+            .await
+            .contains("name=\"revision\" value=\"0\""));
+        let body = |name: &'static [u8], with_logo: bool| {
+            let (filename, logo): (Option<&str>, &[u8]) = if with_logo {
+                (Some("logo.png"), PNG_1X1)
+            } else {
+                (None, b"")
+            };
+            multipart_body(
+                "bnd",
+                &[
+                    ("revision", None, b"0"),
+                    ("site_name", None, name),
+                    ("site_language", None, b"fr"),
+                    ("logo", filename, logo),
+                    ("logo_position", None, b"left"),
+                    ("background_color", None, b"#ffffff"),
+                    ("foreground_color", None, b"#1c1e21"),
+                    ("accent_color", None, b"#0b57d0"),
+                ],
+            )
+        };
+        let headers = || branding_headers(&cookie, "bnd", "http://localhost:8080");
+        let first = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            headers(),
+            Some(Body::from(body(b"First", true))),
+        )
+        .await;
+        assert_eq!(
+            first.status(),
+            StatusCode::SEE_OTHER,
+            "first form must save"
+        );
+        let stale = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            headers(),
+            Some(Body::from(body(b"Stale", false))),
+        )
+        .await;
+        assert_eq!(
+            stale.status(),
+            StatusCode::CONFLICT,
+            "stale form must be rejected"
+        );
+        let saved = state.store.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(saved.site_name, "First");
+        assert_eq!(saved.logo_data.as_deref(), Some(PNG_1X1));
+        assert_eq!(saved.logo_mime.as_deref(), Some("image/png"));
+        assert_eq!(saved.revision, 1);
+        let current_page = req(app, "GET", "/admin/branding", cookie_hdr(&cookie), None).await;
+        assert!(body_text(current_page)
+            .await
+            .contains("name=\"revision\" value=\"1\""));
+    }
+
+    #[tokio::test]
+    async fn branding_stylesheet_validates_values_and_disables_cache() {
+        let (app, state) = test_router().await;
+        let response = req(
+            app.clone(),
+            "GET",
+            "/assets/style.css",
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(body_text(response).await, STYLE_CSS);
+
+        let mut branding = crate::store::SiteBranding {
+            logo_position: "left".into(),
+            background_color: Some("#ffffff".into()),
+            foreground_color: Some("#1c1e21".into()),
+            accent_color: Some("#0b57d0".into()),
+            ..Default::default()
+        };
+        state.store.save_site_branding(&branding).await.unwrap();
+        let response = req(
+            app.clone(),
+            "GET",
+            "/assets/style.css",
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        let css = body_text(response).await;
+        assert!(css.contains(":root,body.admin{--bg:#ffffff;--text:#1c1e21;--accent:#0b57d0;"));
+
+        branding.accent_color = Some("#123456;}body{display:none".into());
+        state.store.save_site_branding(&branding).await.unwrap();
+        let response = req(app, "GET", "/assets/style.css", HeaderMap::new(), None).await;
+        assert_eq!(body_text(response).await, STYLE_CSS);
+    }
+
+    #[tokio::test]
+    async fn branding_admin_roundtrip() {
+        let (app, _state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+
+        // 1) Valid multipart save: PNG logo, position right, valid colors,
+        //    Origin matching the configured base_url.
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("logo", Some("logo.png"), PNG_1X1),
+                ("logo_position", None, b"right"),
+                ("background_color", None, b"#112233"),
+                ("foreground_color", None, b"#445566"),
+                ("accent_color", None, b"#778899"),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(&cookie, "bnd", "http://localhost:8080"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(res.headers().get("location").unwrap(), "/admin/branding");
+
+        // 2) GET /admin/branding is pre-filled from the stored row.
+        let res = req(
+            app.clone(),
+            "GET",
+            "/admin/branding",
+            cookie_hdr(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let page = body_text(res).await;
+        assert!(
+            page.contains(r#"<option value="right" selected>Right</option>"#),
+            "position right selected: {page}"
+        );
+        assert!(
+            page.contains(r##"name="background_color" value="#112233""##),
+            "bg prefilled: {page}"
+        );
+        assert!(
+            page.contains(r##"name="foreground_color" value="#445566""##),
+            "fg prefilled: {page}"
+        );
+        assert!(
+            page.contains(r##"name="accent_color" value="#778899""##),
+            "accent prefilled: {page}"
+        );
+
+        // 3) GET /assets/site-logo is public: deduced type, nosniff, exact bytes.
+        let res = req(
+            app.clone(),
+            "GET",
+            "/assets/site-logo",
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(
+            res.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&bytes[..], PNG_1X1, "served logo bytes");
+
+        // 4) GET / renders the branding styles, the footer and the logo
+        //    (position right => brand-right header class).
+        let res = req(app.clone(), "GET", "/", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let home = body_text(res).await;
+        assert!(
+            home.contains("<style>:root{--bg:#112233;--text:#445566;--accent:#778899;}</style>"),
+            "home style block: {home}"
+        );
+        assert!(
+            home.contains(r#"<img src="/assets/site-logo" alt="MoriNet" class="site-logo">"#),
+            "home logo img: {home}"
+        );
+        assert!(home.contains("mori-nav brand-right"), "brand-right: {home}");
+        assert!(home.contains("site-footer"), "footer: {home}");
+
+        // 5) Re-post WITHOUT a file (empty logo part): the stored logo is
+        //    conserved while the other fields update.
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("logo", None, b""),
+                ("logo_position", None, b"right"),
+                ("background_color", None, b"#a1b2c3"),
+                ("foreground_color", None, b"#d4e5f6"),
+                ("accent_color", None, b"#a7b8c9"),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(&cookie, "bnd", "http://localhost:8080"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+        let res = req(
+            app.clone(),
+            "GET",
+            "/assets/site-logo",
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(
+            &bytes[..],
+            PNG_1X1,
+            "empty logo upload must keep the stored logo"
+        );
+
+        let res = req(
+            app.clone(),
+            "GET",
+            "/admin/branding",
+            cookie_hdr(&cookie),
+            None,
+        )
+        .await;
+        let page = body_text(res).await;
+        assert!(
+            page.contains(r##"name="background_color" value="#a1b2c3""##),
+            "colors still update without a file: {page}"
+        );
+    }
+
+    // ── Phase 22: site language + preset (multipart save) ──────────────────
+
+    /// Colors of the "nuit" preset from the `branding-preset` <select>. The
+    /// preset itself is client-side only (no `name` attribute): choosing it
+    /// fills these three color inputs, then submits the whole form.
+    const PRESET_NUIT: [&str; 3] = ["#12141a", "#e8eaed", "#8ab4f8"];
+
+    /// POST one language with the preset colors, then verify: 303 redirect,
+    /// persisted row (language + preset colors) and the translated admin
+    /// subnav label plus the matching <html lang> attribute.
+    async fn save_language_and_verify(
+        app: &Router,
+        state: &SharedState,
+        cookie: &str,
+        lang: &str,
+        users_label: &str,
+    ) {
+        let [bg, fg, accent] = PRESET_NUIT;
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("site_name", None, b"MoriNet"),
+                ("site_language", None, lang.as_bytes()),
+                ("logo", None, b""),
+                ("logo_position", None, b"left"),
+                ("background_color", None, bg.as_bytes()),
+                ("foreground_color", None, fg.as_bytes()),
+                ("accent_color", None, accent.as_bytes()),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(cookie, "bnd", "http://localhost:8080"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "save lang={lang}");
+        assert_eq!(res.headers().get("location").unwrap(), "/admin/branding");
+
+        // Persistence: the stored row carries the language and preset colors.
+        let stored = state
+            .store
+            .get_site_branding()
+            .await
+            .unwrap()
+            .expect("branding row persisted");
+        assert_eq!(stored.site_language, lang, "persisted site_language");
+        assert_eq!(stored.background_color.as_deref(), Some(bg), "preset bg");
+        assert_eq!(stored.foreground_color.as_deref(), Some(fg), "preset fg");
+        assert_eq!(
+            stored.accent_color.as_deref(),
+            Some(accent),
+            "preset accent"
+        );
+
+        // Translated navigation label (subnav "users" pill) + <html lang>.
+        let res = req(
+            app.clone(),
+            "GET",
+            "/admin/branding",
+            cookie_hdr(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let page = body_text(res).await;
+        let nav = format!(r#"href="/admin/users">{users_label}</a>"#);
+        assert!(
+            page.contains(&nav),
+            "translated nav label {nav} for lang={lang}"
+        );
+        let html_lang = format!(r#"<html lang="{lang}">"#);
+        assert!(page.contains(&html_lang), "<html lang> for lang={lang}");
+    }
+
+    #[tokio::test]
+    async fn branding_language_preset_all_locales_roundtrip() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+        for (lang, users_label) in [
+            ("fr", "Utilisateurs"),
+            ("en", "Users"),
+            ("es", "Usuarios"),
+            ("de", "Benutzer"),
+        ] {
+            save_language_and_verify(&app, &state, &cookie, lang, users_label).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn branding_language_invalid_refused_without_mutation() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+        // Known-good state first: fr + nuit preset.
+        save_language_and_verify(&app, &state, &cookie, "fr", "Utilisateurs").await;
+
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("site_language", None, b"xx"),
+                ("logo", None, b""),
+                ("logo_position", None, b"left"),
+                ("background_color", None, b"#000000"),
+                ("foreground_color", None, b"#ffffff"),
+                ("accent_color", None, b"#123456"),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(&cookie, "bnd", "http://localhost:8080"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "invalid language must be refused"
+        );
+        assert!(
+            body_text(res)
+                .await
+                .contains("site_language must be one of en, fr, es, de"),
+            "rejection reason"
+        );
+
+        // No mutation: the stored row still holds fr + the nuit preset.
+        let stored = state
+            .store
+            .get_site_branding()
+            .await
+            .unwrap()
+            .expect("branding row still present");
+        assert_eq!(stored.site_language, "fr", "language unchanged after 400");
+        assert_eq!(stored.background_color.as_deref(), Some("#12141a"));
+        assert_eq!(stored.foreground_color.as_deref(), Some("#e8eaed"));
+        assert_eq!(stored.accent_color.as_deref(), Some("#8ab4f8"));
+    }
+
+    #[tokio::test]
+    async fn branding_foreign_origin_no_mutation() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+
+        // Same admin, valid multipart body, but a foreign Origin.
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("logo", Some("logo.png"), PNG_1X1),
+                ("logo_position", None, b"right"),
+                ("background_color", None, b"#112233"),
+                ("foreground_color", None, b"#445566"),
+                ("accent_color", None, b"#778899"),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(&cookie, "bnd", "https://evil.example"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Base unchanged: no branding row was written.
+        assert!(
+            state.store.get_site_branding().await.unwrap().is_none(),
+            "foreign Origin must not mutate the branding singleton"
+        );
+        let res = req(
+            app.clone(),
+            "GET",
+            "/assets/site-logo",
+            HeaderMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let res = req(
+            app.clone(),
+            "GET",
+            "/admin/branding",
+            cookie_hdr(&cookie),
+            None,
+        )
+        .await;
+        let page = body_text(res).await;
+        assert!(
+            page.contains(r#"<option value="left" selected>Left</option>"#),
+            "defaults kept: {page}"
+        );
+        assert!(
+            page.contains(r##"name="background_color" value="#f4f5f7""##),
+            "default colors kept: {page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn branding_invalid_inputs_do_not_mutate() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+
+        // Each case is a full multipart body where exactly one field is
+        // invalid; every other field is valid. All are posted with a
+        // same-origin Origin so only input validation can reject them.
+        type TestField<'a> = (&'a str, Option<&'a str>, &'a [u8]);
+        type TestCase<'a> = (&'a str, Vec<TestField<'a>>);
+        let cases: [TestCase; 4] = [
+            (
+                "invalid color",
+                vec![
+                    ("logo", Some("logo.png"), PNG_1X1),
+                    ("logo_position", None, b"right"),
+                    ("background_color", None, b"not-a-color"),
+                    ("foreground_color", None, b"#445566"),
+                    ("accent_color", None, b"#778899"),
+                ],
+            ),
+            (
+                "position center",
+                vec![
+                    ("logo", Some("logo.png"), PNG_1X1),
+                    ("logo_position", None, b"center"),
+                    ("background_color", None, b"#112233"),
+                    ("foreground_color", None, b"#445566"),
+                    ("accent_color", None, b"#778899"),
+                ],
+            ),
+            (
+                "svg in logo field",
+                vec![
+                    (
+                        "logo",
+                        Some("logo.svg"),
+                        b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                    ),
+                    ("logo_position", None, b"right"),
+                    ("background_color", None, b"#112233"),
+                    ("foreground_color", None, b"#445566"),
+                    ("accent_color", None, b"#778899"),
+                ],
+            ),
+            (
+                "duplicate logo_position",
+                vec![
+                    ("logo", Some("logo.png"), PNG_1X1),
+                    ("logo_position", None, b"left"),
+                    ("logo_position", None, b"right"),
+                    ("background_color", None, b"#112233"),
+                    ("foreground_color", None, b"#445566"),
+                    ("accent_color", None, b"#778899"),
+                ],
+            ),
+        ];
+
+        for (label, parts) in cases {
+            let body = multipart_body("bnd", &parts);
+            let res = req(
+                app.clone(),
+                "POST",
+                "/admin/branding",
+                branding_headers(&cookie, "bnd", "http://localhost:8080"),
+                Some(Body::from(body)),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "case: {label}");
+            assert!(
+                state.store.get_site_branding().await.unwrap().is_none(),
+                "case {label} must not mutate the branding singleton"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn branding_reader_cannot_change_settings() {
+        let (app, state) = test_router().await;
+
+        // A fictitious reader account, created like the other reader tests.
+        state
+            .store
+            .create_user("reader@example.com", "pw", "reader")
+            .await
+            .unwrap();
+        let cookie = login_as(&app, "reader@example.com", "pw").await;
+
+        // Fully valid multipart body with a legitimate Origin: only the
+        // reader role can reject it.
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("logo", Some("logo.png"), PNG_1X1),
+                ("logo_position", None, b"right"),
+                ("background_color", None, b"#112233"),
+                ("foreground_color", None, b"#445566"),
+                ("accent_color", None, b"#778899"),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(&cookie, "bnd", "http://localhost:8080"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // The branding singleton stays untouched.
+        assert!(
+            state.store.get_site_branding().await.unwrap().is_none(),
+            "reader must not mutate the branding singleton"
+        );
+    }
+
+    #[tokio::test]
+    async fn branding_site_name_roundtrip() {
+        let (app, state) = test_router().await;
+        let cookie = login_cookie(&app).await;
+
+        // Full admin roundtrip body (logo, position, colors) plus the
+        // site_name field.
+        let body = multipart_body(
+            "bnd",
+            &[
+                ("logo", Some("logo.png"), PNG_1X1),
+                ("logo_position", None, b"right"),
+                ("background_color", None, b"#112233"),
+                ("foreground_color", None, b"#445566"),
+                ("accent_color", None, b"#778899"),
+                ("site_name", None, b"Mon <site> & Co"),
+            ],
+        );
+        let res = req(
+            app.clone(),
+            "POST",
+            "/admin/branding",
+            branding_headers(&cookie, "bnd", "http://localhost:8080"),
+            Some(Body::from(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(res.headers().get("location").unwrap(), "/admin/branding");
+
+        // The stored row carries the new site name.
+        assert_eq!(
+            state
+                .store
+                .get_site_branding()
+                .await
+                .unwrap()
+                .unwrap()
+                .site_name,
+            "Mon <site> & Co"
+        );
+
+        // RED (confirmed bug): the <title> tag must render the custom site
+        // name, HTML-escaped, instead of the literal "MoriNet".
+        let res = req(
+            app.clone(),
+            "GET",
+            "/admin/branding",
+            cookie_hdr(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let branding = body_text(res).await;
+        assert!(
+            branding.contains("<title>Mon &lt;site&gt; &amp; Co — General</title>"),
+            "branding title must use the escaped custom site name: {branding}"
+        );
+
+        // GET / with the session cookie renders the site name.
+        let res = req(app.clone(), "GET", "/", cookie_hdr(&cookie), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let home = body_text(res).await;
+        assert!(
+            home.contains("<title>Mon &lt;site&gt; &amp; Co — Vaults</title>"),
+            "home title must use the escaped custom site name: {home}"
+        );
+        assert!(
+            home.contains("Mon &lt;site&gt; &amp; Co"),
+            "home site name escaped: {home}"
+        );
+        assert!(
+            !home.contains("Mon <site>"),
+            "home must not contain raw site name: {home}"
+        );
     }
 }
