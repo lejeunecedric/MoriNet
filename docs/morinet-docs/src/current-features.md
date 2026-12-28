@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Current features
-description: Features present on the main branch (1.6.2 line) — not yet a published release.
+description: Features present in the 1.6.2 source tree.
 generated:
   by: process:morinet-docs
   at: '2026-12-28T00:00:00Z'
@@ -9,9 +9,8 @@ generated:
 
 # Current features
 
-This page describes what the `main` branch (1.6.2 line) contains **right now**.
-It is a snapshot of work in progress, not the announcement of a published
-release — some items are delivered, others are explicitly still upcoming.
+This page describes the 1.6.2 source tree. Some items are implemented;
+others are explicitly still upcoming. See GitHub releases for published builds.
 
 ## Delivered on main
 

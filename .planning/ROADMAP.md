@@ -15,7 +15,7 @@
 - ✅ **v1.2 Team Access** — Phases 15–17 — shipped 2026-11-06 (`v1.3.0`, live on holldemo) → full phase details: [milestones/v1.2-ROADMAP.md](milestones/v1.2-ROADMAP.md)
 - ✅ **v1.3 OKF Bundle Support** — Phase 18 (+18.1) — shipped 2026-11-06 (released as `v1.4.0`; issue #11 closed) → full phase details: [milestones/v1.3-ROADMAP.md](milestones/v1.3-ROADMAP.md)
 - ✅ **v1.4 Statistics & Observability** — Phases 19–20 — shipped 2026-11-20 (issue #10 closed) → full phase details: [milestones/v1.4-ROADMAP.md](milestones/v1.4-ROADMAP.md)
-- 🚧 **v1.6 Offline Reading & Polish** — Phases 21–25 — started 2026-11-20. The milestone remains incomplete: `main` is 1.6.2, while the latest published GitHub release is v1.5.0; offline reading is not shipped.
+- 🚧 **v1.6 Offline Reading & Polish** — Phases 21–25 — started 2026-11-20. The milestone remains incomplete: the source tree is 1.6.2, but offline reading is not shipped.
 
 ## Phases
 

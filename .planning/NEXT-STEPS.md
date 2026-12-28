@@ -2,7 +2,7 @@
 
 ## État des lieux
 
-- origin/main : Cargo 1.6.2 ; dernière release GitHub publiée : 1.5.0.
+- Source `main` : Cargo 1.6.2 ; voir les releases GitHub pour les binaires publiés.
 - Phase 21 et code Phase 22 sur main. UAT 22 historique local sur fixture isolée : 15/15 ; 686 tests historiques, 4 ignorés ; validators absents.
 - Branche locale principale sale et en retard.
 - Phase 23 (offline) partiellement commencée dans le worktree principal, non publiée et inachevée ; service worker absent, donc non livrée ; plan v7 présent uniquement dans le worktree principal. Du code existe déjà : ne pas repartir de zéro.

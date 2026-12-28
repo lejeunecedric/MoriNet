@@ -5,7 +5,7 @@ milestone_name: Offline Reading & Polish
 status: ready_to_plan
 stopped_at: Phase 22 implemented on main and UAT completed on isolated local fixture; Phase 23 work exists locally but is unfinished and unpublished
 last_updated: 2026-12-28T00:00:00.000Z
-last_activity: 2026-12-28 -- Document 1.6.2 main, pending work and next steps; 1.5.0 remains latest GitHub release
+last_activity: 2026-12-28 -- Document 1.6.2, pending work and next steps; see GitHub releases for published binaries
 progress:
   total_phases: 5
   completed_phases: 1
