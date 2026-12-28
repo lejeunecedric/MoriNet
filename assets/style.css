@@ -101,6 +101,25 @@ a:hover { text-decoration: underline; }
   color: var(--on-accent);
   font-size: .82rem;
 }
+/* GSD bandeau branding: stored logo served by the fixed /assets/site-logo
+   route. Capped dimensions keep the header height stable; object-fit
+   preserves the image ratio. */
+.mori-nav .site-logo {
+  max-width: 160px;
+  max-height: 36px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--r-2);
+}
+/* logo_position == right: brand on the right, account menu on the left.
+   order swaps the flex items; margin-right:auto replaces the nav's usual
+   margin-left:auto so the brand is pushed to the far right. */
+.mori-nav.brand-right .brand { order: 2; }
+.mori-nav.brand-right nav { order: 1; margin-left: 0; margin-right: auto; }
+@media (max-width: 640px) {
+  .mori-nav .site-logo { max-width: 110px; max-height: 28px; }
+}
 .mori-nav nav { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 
 /* pill controls (admin entry, account trigger) */
@@ -351,6 +370,7 @@ code {
   flex: 1;
   text-align: left;
   background: transparent;
+  color: var(--text);
   border: 0;
   padding: 7px 9px;
   cursor: pointer;
@@ -379,3 +399,9 @@ code {
   }
   .btn-quiet:hover { background: rgba(242, 139, 130, .12); }
 }
+body.admin { --bg:#f6f5f1; --card:#fffefb; --card-2:#eeebe4; --border:#e3e0d8; --text:#1c1e21; --muted:#5c6067; --accent:#2563eb; }
+body.admin h1, body.admin h2 { letter-spacing:-.02em; }
+body.admin :focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+body.admin form label { display:inline-block; margin:.25rem 0; }
+.site-footer { margin-top:2rem; padding-top:1rem; border-top:1px solid var(--border); color:var(--muted); font-size:.8rem; }
+@media (prefers-color-scheme:dark) { body.admin { --bg:#17191d; --card:#202329; --card-2:#2b2e35; --border:#414650; --text:#f0f0ef; --muted:#b3b7bf; --accent:#79b2ff; } }

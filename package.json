@@ -1,0 +1,14 @@
+{
+  "name": "morinet-browser-tests",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Browser tests for MoriNet (playwright-core).",
+  "type": "module",
+  "scripts": {
+    "test:browser:general": "node tests/browser/general-presets.mjs",
+    "test:browser:legacy-i18n": "node tests/browser/legacy-i18n.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}

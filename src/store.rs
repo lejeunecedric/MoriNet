@@ -79,6 +79,50 @@ pub struct AccessibleVault {
     pub direct_share: bool,
 }
 
+/// Site-wide branding singleton (migrations 0017/0018/0019, table
+/// `site_branding`).
+/// The "no branding" state is the *absence of a row*, not a default row.
+#[derive(Debug, Clone)]
+pub struct SiteBranding {
+    /// Monotonic version used to reject stale administration forms.
+    pub revision: i64,
+    /// Display name of the site (migration 0018): `TEXT NOT NULL DEFAULT
+    /// 'MoriNet'` with a CHECK on 1..=80 trimmed chars.
+    pub site_name: String,
+    /// Interface language (migration 0019): `TEXT NOT NULL DEFAULT 'en'`
+    /// with a CHECK restricting it to 'fr', 'en', 'es', 'de'.
+    pub site_language: String,
+    /// Raw logo bytes; `None` = no logo. Must be `None` together with
+    /// `logo_mime` (enforced by the table CHECK).
+    pub logo_data: Option<Vec<u8>>,
+    pub logo_mime: Option<String>,
+    /// `'left'` or `'right'` (table CHECK). Note: `Default` yields `""`,
+    /// which the CHECK rejects on save — callers set a valid position.
+    pub logo_position: String,
+    pub background_color: Option<String>,
+    pub foreground_color: Option<String>,
+    pub accent_color: Option<String>,
+}
+
+impl Default for SiteBranding {
+    /// `site_name` defaults to `"MoriNet"` (the migration 0018 column
+    /// default) and `site_language` to `"en"` (the migration 0019 column
+    /// default); other fields keep the former derived defaults.
+    fn default() -> Self {
+        SiteBranding {
+            revision: 0,
+            site_name: "MoriNet".to_string(),
+            site_language: "en".to_string(),
+            logo_data: None,
+            logo_mime: None,
+            logo_position: String::new(),
+            background_color: None,
+            foreground_color: None,
+            accent_color: None,
+        }
+    }
+}
+
 /// What the user may do on a vault. Ordering matters: `None < Read < Write`,
 /// so `max()` picks the strongest grant when several sources overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2155,6 +2199,124 @@ impl Store {
             display_name,
         }))
     }
+
+    /// Read the branding singleton. `None` when no row exists yet — that
+    /// absence is the "no branding" state (migration 0017 is retrocompatible).
+    pub async fn get_site_branding(&self) -> anyhow::Result<Option<SiteBranding>> {
+        type BrandingRow = (
+            Option<Vec<u8>>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            i64,
+        );
+        let row: Option<BrandingRow> = sqlx::query_as(
+            "SELECT logo_data, logo_mime, logo_position, background_color, \
+             foreground_color, accent_color, site_name, site_language, revision \
+             FROM site_branding WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(
+                logo_data,
+                logo_mime,
+                logo_position,
+                background_color,
+                foreground_color,
+                accent_color,
+                site_name,
+                site_language,
+                revision,
+            )| {
+                SiteBranding {
+                    revision,
+                    site_name,
+                    site_language,
+                    logo_data,
+                    logo_mime,
+                    logo_position,
+                    background_color,
+                    foreground_color,
+                    accent_color,
+                }
+            },
+        ))
+    }
+
+    /// UPSERT the branding singleton (id = 1). Every field is bound, so a
+    /// `None` logo clears the BLOB; the table CHECK requires `logo_data` and
+    /// `logo_mime` to be both NULL or both set.
+    pub async fn save_site_branding(&self, branding: &SiteBranding) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO site_branding \
+             (id, logo_data, logo_mime, logo_position, background_color, \
+             foreground_color, accent_color, site_name, site_language, revision) \
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 1) \
+             ON CONFLICT(id) DO UPDATE SET \
+             logo_data = excluded.logo_data, \
+             logo_mime = excluded.logo_mime, \
+             logo_position = excluded.logo_position, \
+             background_color = excluded.background_color, \
+             foreground_color = excluded.foreground_color, \
+             accent_color = excluded.accent_color, \
+             site_name = excluded.site_name, \
+             site_language = excluded.site_language, \
+             revision = site_branding.revision + 1",
+        )
+        .bind(&branding.logo_data)
+        .bind(&branding.logo_mime)
+        .bind(&branding.logo_position)
+        .bind(&branding.background_color)
+        .bind(&branding.foreground_color)
+        .bind(&branding.accent_color)
+        .bind(&branding.site_name)
+        .bind(&branding.site_language)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically save only if the singleton still has the expected revision.
+    /// Revision zero also represents a singleton that has not been created.
+    pub async fn save_site_branding_if_revision(
+        &self,
+        branding: &SiteBranding,
+        expected: i64,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO site_branding \
+             (id, logo_data, logo_mime, logo_position, background_color, \
+              foreground_color, accent_color, site_name, site_language, revision) \
+             SELECT 1, ?, ?, ?, ?, ?, ?, ?, ?, 1 \
+             WHERE ? = 0 OR EXISTS (SELECT 1 FROM site_branding WHERE id = 1) \
+             ON CONFLICT(id) DO UPDATE SET \
+             logo_data = excluded.logo_data, logo_mime = excluded.logo_mime, \
+             logo_position = excluded.logo_position, \
+             background_color = excluded.background_color, \
+             foreground_color = excluded.foreground_color, \
+             accent_color = excluded.accent_color, site_name = excluded.site_name, \
+             site_language = excluded.site_language, revision = site_branding.revision + 1 \
+             WHERE site_branding.revision = ?",
+        )
+        .bind(&branding.logo_data)
+        .bind(&branding.logo_mime)
+        .bind(&branding.logo_position)
+        .bind(&branding.background_color)
+        .bind(&branding.foreground_color)
+        .bind(&branding.accent_color)
+        .bind(&branding.site_name)
+        .bind(&branding.site_language)
+        .bind(expected)
+        .bind(expected)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
 #[cfg(test)]
@@ -2189,6 +2351,82 @@ mod tests {
             .fetch_all(&s.pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn site_branding_roundtrip_via_store_methods() {
+        let s = store().await;
+        // Empty state = absence of a row.
+        assert!(s.get_site_branding().await.unwrap().is_none());
+
+        let branding = SiteBranding {
+            revision: 0,
+            site_name: "MoriNet Tests".to_string(),
+            site_language: "en".to_string(),
+            logo_data: Some(vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF]),
+            logo_mime: Some("image/png".to_string()),
+            logo_position: "right".to_string(),
+            background_color: Some("#0b0f14".to_string()),
+            foreground_color: None,
+            accent_color: Some("#ffb000".to_string()),
+        };
+        s.save_site_branding(&branding).await.unwrap();
+
+        let loaded = s
+            .get_site_branding()
+            .await
+            .unwrap()
+            .expect("branding row after save");
+        assert_eq!(loaded.site_name, "MoriNet Tests");
+        assert_eq!(loaded.logo_data, branding.logo_data);
+        assert_eq!(loaded.logo_mime, branding.logo_mime);
+        assert_eq!(loaded.logo_position, "right");
+        assert_eq!(loaded.background_color.as_deref(), Some("#0b0f14"));
+        assert_eq!(loaded.foreground_color, None);
+        assert_eq!(loaded.accent_color.as_deref(), Some("#ffb000"));
+
+        // UPSERT singleton: a second save updates the same row (id = 1) and
+        // preserves the BLOB when only a color changes.
+        let recolored = SiteBranding {
+            accent_color: Some("#00c853".to_string()),
+            ..loaded.clone()
+        };
+        s.save_site_branding(&recolored).await.unwrap();
+        let again = s
+            .get_site_branding()
+            .await
+            .unwrap()
+            .expect("branding row after re-save");
+        assert_eq!(again.logo_data, branding.logo_data);
+        assert_eq!(again.accent_color.as_deref(), Some("#00c853"));
+        assert_eq!(again.site_name, "MoriNet Tests", "UPSERT keeps site_name");
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM site_branding")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "singleton row must not duplicate");
+
+        // Nullable logo: both NULL satisfies the table CHECK and roundtrips.
+        let no_logo = SiteBranding {
+            revision: 0,
+            site_name: "MoriNet".to_string(),
+            site_language: "en".to_string(),
+            logo_data: None,
+            logo_mime: None,
+            logo_position: "left".to_string(),
+            background_color: None,
+            foreground_color: None,
+            accent_color: None,
+        };
+        s.save_site_branding(&no_logo).await.unwrap();
+        let cleared = s
+            .get_site_branding()
+            .await
+            .unwrap()
+            .expect("branding row after clearing logo");
+        assert_eq!(cleared.logo_data, None);
+        assert_eq!(cleared.logo_mime, None);
+        assert_eq!(cleared.logo_position, "left");
     }
 
     #[tokio::test]
@@ -4987,5 +5225,462 @@ mod vault_ops_tests {
             s.vault_dead_links("indep").await.unwrap().as_deref(),
             Some(dead2)
         );
+    }
+}
+
+/// Migration 0017 (site_branding): singleton branding parameters.
+/// SQL-shape tests only — no product code added (GSD targeted task).
+#[cfg(test)]
+mod site_branding_tests {
+    use super::*;
+
+    async fn st() -> Store {
+        Store::connect_memory().await.expect("store")
+    }
+
+    /// Fresh base: the table exists but holds no singleton row —
+    /// absence of row means current default values (retrocompatible).
+    #[tokio::test]
+    async fn branding_fresh_base_has_no_singleton_row() {
+        let s = st().await;
+        let rows: Vec<(i64,)> = sqlx::query_as("SELECT id FROM site_branding")
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "a new base must start without a site_branding row"
+        );
+    }
+
+    /// Insert id=1 with NULL logo: logo_position defaults to 'left'.
+    #[tokio::test]
+    async fn branding_insert_id1_null_logo_defaults_left() {
+        let s = st().await;
+        sqlx::query("INSERT INTO site_branding (id) VALUES (1)")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let (position, data, mime): (String, Option<Vec<u8>>, Option<String>) = sqlx::query_as(
+            "SELECT logo_position, logo_data, logo_mime \
+                 FROM site_branding WHERE id = 1",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(position, "left", "default position must be 'left'");
+        assert!(data.is_none(), "logo_data must stay NULL");
+        assert!(mime.is_none(), "logo_mime must stay NULL");
+    }
+
+    /// Colors are NULL by default and round-trip through UPDATE/SELECT.
+    #[tokio::test]
+    async fn branding_colors_read_and_update() {
+        let s = st().await;
+        sqlx::query("INSERT INTO site_branding (id) VALUES (1)")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let defaults: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT background_color, foreground_color, accent_color \
+             FROM site_branding WHERE id = 1",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(defaults, (None, None, None), "colors default to NULL");
+
+        sqlx::query(
+            "UPDATE site_branding SET background_color = '#112233', \
+             foreground_color = '#eeeeee', accent_color = '#cc0000' WHERE id = 1",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let got: (String, String, String) = sqlx::query_as(
+            "SELECT background_color, foreground_color, accent_color \
+             FROM site_branding WHERE id = 1",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            (
+                "#112233".to_string(),
+                "#eeeeee".to_string(),
+                "#cc0000".to_string()
+            ),
+            "updated colors must read back verbatim"
+        );
+    }
+
+    /// The singleton CHECK (id = 1) rejects any other id.
+    #[tokio::test]
+    async fn branding_rejects_id2() {
+        let s = st().await;
+        let rejected = sqlx::query("INSERT INTO site_branding (id) VALUES (2)")
+            .execute(&s.pool)
+            .await;
+        assert!(rejected.is_err(), "CHECK (id = 1) must reject id=2");
+    }
+
+    /// logo_position is restricted to 'left' / 'right'.
+    #[tokio::test]
+    async fn branding_rejects_invalid_position() {
+        let s = st().await;
+        let rejected =
+            sqlx::query("INSERT INTO site_branding (id, logo_position) VALUES (1, 'center')")
+                .execute(&s.pool)
+                .await;
+        assert!(
+            rejected.is_err(),
+            "CHECK must reject positions outside left/right"
+        );
+        // 'right' is accepted.
+        sqlx::query("INSERT INTO site_branding (id, logo_position) VALUES (1, 'right')")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Logo pair integrity: data and mime must be both NULL or both set.
+    #[tokio::test]
+    async fn branding_rejects_incomplete_logo() {
+        let s = st().await;
+        // Data without mime.
+        let rejected =
+            sqlx::query("INSERT INTO site_branding (id, logo_data) VALUES (1, x'89504e47')")
+                .execute(&s.pool)
+                .await;
+        assert!(
+            rejected.is_err(),
+            "logo_data without logo_mime must be rejected"
+        );
+        // Mime without data.
+        let rejected =
+            sqlx::query("INSERT INTO site_branding (id, logo_mime) VALUES (1, 'image/png')")
+                .execute(&s.pool)
+                .await;
+        assert!(
+            rejected.is_err(),
+            "logo_mime without logo_data must be rejected"
+        );
+        // Complete pair is accepted.
+        sqlx::query(
+            "INSERT INTO site_branding (id, logo_data, logo_mime) \
+             VALUES (1, x'89504e47', 'image/png')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    }
+
+    /// site_language defaults to 'en', accepts fr/en/es/de, rejects anything else.
+    #[tokio::test]
+    async fn site_language_default_and_constraints() {
+        let s = st().await;
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM site_branding")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "a new base must start with no site_branding row");
+
+        sqlx::query("INSERT INTO site_branding (id) VALUES (1)")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let (lang,): (String,) =
+            sqlx::query_as("SELECT site_language FROM site_branding WHERE id = 1")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(lang, "en", "site_language must default to 'en'");
+
+        for code in ["fr", "en", "es", "de"] {
+            sqlx::query("UPDATE site_branding SET site_language = ? WHERE id = 1")
+                .bind(code)
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            let (got,): (String,) =
+                sqlx::query_as("SELECT site_language FROM site_branding WHERE id = 1")
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(got, code, "site_language must round-trip '{code}'");
+        }
+
+        let rejected = sqlx::query("UPDATE site_branding SET site_language = ? WHERE id = 1")
+            .bind("xx")
+            .execute(&s.pool)
+            .await;
+        assert!(rejected.is_err(), "CHECK must reject 'xx'");
+        let (lang,): (String,) =
+            sqlx::query_as("SELECT site_language FROM site_branding WHERE id = 1")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            lang, "de",
+            "a rejected UPDATE must leave the old value intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn branding_revision_migration_preserves_existing_row() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for migration in [
+            include_str!("../migrations/0017_site_branding.sql"),
+            include_str!("../migrations/0018_site_name.sql"),
+            include_str!("../migrations/0019_site_language.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO site_branding (id, site_name, site_language, logo_position, logo_data, logo_mime, background_color, foreground_color, accent_color) VALUES (1, 'Avant', 'fr', 'right', x'89504e47', 'image/png', '#112233', '#445566', '#778899')")
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/0020_site_branding_revision.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row: (String, String, String, i64) = sqlx::query_as(
+            "SELECT site_name, site_language, logo_position, revision FROM site_branding WHERE id = 1",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(row, ("Avant".into(), "fr".into(), "right".into(), 0));
+        assert!(
+            sqlx::query("UPDATE site_branding SET revision = -1 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        let store = Store { pool: pool.clone() };
+        let before = store.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(
+            before.logo_data.as_deref(),
+            Some(&[0x89, 0x50, 0x4e, 0x47][..])
+        );
+        assert_eq!(before.logo_mime.as_deref(), Some("image/png"));
+        assert_eq!(before.background_color.as_deref(), Some("#112233"));
+        assert_eq!(before.foreground_color.as_deref(), Some("#445566"));
+        assert_eq!(before.accent_color.as_deref(), Some("#778899"));
+        let first = SiteBranding {
+            site_name: "First".into(),
+            ..before.clone()
+        };
+        let second = SiteBranding {
+            site_name: "Second".into(),
+            ..before.clone()
+        };
+        let (a, b) = tokio::join!(
+            store.save_site_branding_if_revision(&first, 0),
+            store.save_site_branding_if_revision(&second, 0),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(a, b, "only one writer may update the migrated row");
+        let saved = store.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.logo_data, before.logo_data);
+        assert_eq!(saved.logo_mime, before.logo_mime);
+        assert_eq!(saved.background_color, before.background_color);
+        assert_eq!(saved.foreground_color, before.foreground_color);
+        assert_eq!(saved.accent_color, before.accent_color);
+    }
+
+    #[tokio::test]
+    async fn branding_revision_concurrent_writes_have_one_winner() {
+        let s = st().await;
+        assert!(s.get_site_branding().await.unwrap().is_none());
+        let first = SiteBranding {
+            site_name: "First".into(),
+            logo_position: "left".into(),
+            ..Default::default()
+        };
+        let second = SiteBranding {
+            site_name: "Second".into(),
+            logo_position: "left".into(),
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            s.save_site_branding_if_revision(&first, 0),
+            s.save_site_branding_if_revision(&second, 0),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_ne!(a, b, "only one writer may succeed at the same revision");
+        let saved = s.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.site_name, if a { "First" } else { "Second" });
+        assert!(!s.save_site_branding_if_revision(&second, 0).await.unwrap());
+        let saved_again = s.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(saved_again.site_name, saved.site_name);
+        assert_eq!(saved_again.revision, saved.revision);
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM site_branding")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn branding_revision_legacy_writer_across_file_backed_pools() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morinet-branding-revision-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("fixture.db");
+        let first = Store::connect(&path).await.unwrap();
+        let second = Store::connect(&path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO site_branding (id, site_name, logo_position) VALUES (1, 'Before', 'left')",
+        )
+        .execute(&first.pool)
+        .await
+        .unwrap();
+        let stale = second.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(stale.revision, 1);
+        sqlx::query("UPDATE site_branding SET site_name = 'After' WHERE id = 1")
+            .execute(&first.pool)
+            .await
+            .unwrap();
+        assert!(!second
+            .save_site_branding_if_revision(&stale, stale.revision)
+            .await
+            .unwrap());
+        let saved = second.get_site_branding().await.unwrap().unwrap();
+        assert_eq!((saved.site_name.as_str(), saved.revision), ("After", 2));
+        first.pool.close().await;
+        second.pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Migration 0019 must preserve an existing row: site_name and logo_position
+    /// stay untouched, site_language gets the default 'en'.
+    #[tokio::test]
+    async fn site_language_migration_preserves_existing_row() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0017_site_branding.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0018_site_name.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO site_branding (id, site_name, logo_position) VALUES (1, 'Avant', 'right')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0019_site_language.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (site_name, logo_position, site_language): (String, String, String) = sqlx::query_as(
+            "SELECT site_name, logo_position, site_language FROM site_branding WHERE id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                site_name.as_str(),
+                logo_position.as_str(),
+                site_language.as_str()
+            ),
+            ("Avant", "right", "en"),
+            "migration 0019 must preserve existing values and default site_language to 'en'"
+        );
+    }
+
+    #[tokio::test]
+    async fn branding_revision_overflow_fails_closed() {
+        let s = st().await;
+        sqlx::query(
+            "INSERT INTO site_branding (id, logo_position, revision) VALUES (1, 'left', ?)",
+        )
+        .bind(i64::MAX)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let saved = s.get_site_branding().await.unwrap().unwrap();
+        assert!(s
+            .save_site_branding_if_revision(&saved, i64::MAX)
+            .await
+            .is_err());
+        let row: (i64, String) =
+            sqlx::query_as("SELECT revision, typeof(revision) FROM site_branding WHERE id = 1")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (i64::MAX, "integer".to_owned()));
+        // A legacy UPDATE that does not touch revision at i64::MAX must fail
+        // closed: the trigger's revision + 1 overflows to REAL and the CHECK
+        // rejects the whole statement atomically.
+        let legacy = sqlx::query("UPDATE site_branding SET site_name = 'Legacy' WHERE id = 1")
+            .execute(&s.pool)
+            .await;
+        assert!(
+            legacy.is_err(),
+            "legacy UPDATE at revision = i64::MAX must be rejected"
+        );
+        let row: (i64, String) =
+            sqlx::query_as("SELECT revision, typeof(revision) FROM site_branding WHERE id = 1")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (i64::MAX, "integer".to_owned()));
+    }
+
+    /// Legacy writers (raw SQL that never touches `revision`) must still
+    /// advance the revision, otherwise stale optimistic-concurrency saves
+    /// would be accepted.
+    #[tokio::test]
+    async fn branding_revision_legacy_writers_advance_revision() {
+        let s = st().await;
+        sqlx::query(
+            "INSERT INTO site_branding (id, site_name, logo_position) VALUES (1, 'Old', 'left')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let ancienne_valeur = s.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(ancienne_valeur.revision, 1);
+        assert_eq!(ancienne_valeur.site_name, "Old");
+        sqlx::query("UPDATE site_branding SET site_name = 'New' WHERE id = 1")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let current = s.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(current.revision, 2);
+        assert_eq!(current.site_name, "New");
+        assert!(
+            !s.save_site_branding_if_revision(&ancienne_valeur, 1)
+                .await
+                .unwrap(),
+            "saving with the stale revision 1 must be rejected"
+        );
+        let after = s.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(after.site_name, "New", "rejected save must keep 'New'");
+        assert_eq!(after.revision, 2);
+        // A legacy UPSERT (INSERT ... ON CONFLICT DO UPDATE) must advance the
+        // revision too: the UPDATE branch leaves revision untouched, so the
+        // trigger bumps it from 2 to 3.
+        sqlx::query(
+            "INSERT INTO site_branding (id, site_name, logo_position) VALUES (1, 'Upsert', 'left') \
+             ON CONFLICT(id) DO UPDATE SET site_name = excluded.site_name",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let upserted = s.get_site_branding().await.unwrap().unwrap();
+        assert_eq!(upserted.revision, 3);
+        assert_eq!(upserted.site_name, "Upsert");
     }
 }
