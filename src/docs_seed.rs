@@ -1,6 +1,6 @@
 //! Boot-seeded global documentation vault (REQ-VLT-013).
 //!
-//! Six user-facing English pages are embedded in the binary at compile time
+//! Seven user-facing English pages are embedded in the binary at compile time
 //! and, on the very first boot of an instance, written to
 //! `<data_dir>/docs/morinet-docs/` as a native mdBook source, built through
 //! the normal mdbook pipeline and registered as the global vault
@@ -8,10 +8,10 @@
 //! A marker file (`<data_dir>/docs/.morinet-docs-seed`) holds the seed
 //! version: while its content equals `SEED_MARKER_VALUE` nothing is rewritten
 //! (operator edits survive every restart). When a new binary ships a newer
-//! marker value, every existing install re-seeds ONCE at next boot: the
-//! embedded pages overwrite the vault (first-party content — replacing it is
-//! the point, D-03) and the stale compiled `book/` is deleted so the new
-//! content actually renders.
+//! marker value, every existing install runs ONE non-destructive catch-up
+//! pass at next boot: only the embedded pages MISSING from the existing
+//! tree are added (no-replace writes) — existing files, operator edits
+//! included, are never modified and the compiled `book/` is never deleted.
 
 use std::path::{Path, PathBuf};
 
@@ -26,25 +26,29 @@ pub const DOCS_NAME: &str = "MoriNet Documentation";
 /// `SEED_MARKER_VALUE`.
 const MARKER_NAME: &str = ".morinet-docs-seed";
 /// Current seed marker version. Bump when embedded docs content changes so
-/// every existing install re-seeds once at next boot (D-03).
+/// every existing install runs one catch-up pass at next boot.
 /// "2" = OKF frontmatter pages + render-time stripper shipped.
-const SEED_MARKER_VALUE: &str = "2";
+/// "3" = non-destructive seed: missing pages added, existing files never
+/// touched, `book/` never deleted.
+const SEED_MARKER_VALUE: &str = "3";
 
 const BOOK_TOML: &str = include_str!("../docs/morinet-docs/book.toml");
 const SUMMARY_MD: &str = include_str!("../docs/morinet-docs/src/SUMMARY.md");
 const QUICKSTART_MD: &str = include_str!("../docs/morinet-docs/src/quickstart.md");
+const CURRENT_FEATURES_MD: &str = include_str!("../docs/morinet-docs/src/current-features.md");
 const CONFIG_REFERENCE_MD: &str = include_str!("../docs/morinet-docs/src/config-reference.md");
 const WEBDAV_MD: &str = include_str!("../docs/morinet-docs/src/webdav.md");
 const MCP_MD: &str = include_str!("../docs/morinet-docs/src/mcp.md");
 const SHARING_AND_ROLES_MD: &str = include_str!("../docs/morinet-docs/src/sharing-and-roles.md");
 const FAQ_MD: &str = include_str!("../docs/morinet-docs/src/faq.md");
 
-/// The eight embedded files: (relative path, content).
-fn pages() -> [(&'static str, &'static str); 8] {
+/// The nine embedded files: (relative path, content).
+fn pages() -> [(&'static str, &'static str); 9] {
     [
         ("book.toml", BOOK_TOML),
         ("src/SUMMARY.md", SUMMARY_MD),
         ("src/quickstart.md", QUICKSTART_MD),
+        ("src/current-features.md", CURRENT_FEATURES_MD),
         ("src/config-reference.md", CONFIG_REFERENCE_MD),
         ("src/webdav.md", WEBDAV_MD),
         ("src/mcp.md", MCP_MD),
@@ -87,7 +91,8 @@ fn seeded_book_toml_with(content: &str, exe: Option<&std::path::Path>) -> String
 }
 
 /// True when the marker exists and its trimmed content equals the current
-/// seed version. A missing, unreadable or stale marker means "re-seed" (D-03).
+/// seed version. A missing, unreadable or stale marker means a seed pass
+/// runs — non-destructive since marker "3": only missing pages are added.
 fn marker_is_current(marker: &Path) -> bool {
     std::fs::read_to_string(marker)
         .map(|content| content.trim() == SEED_MARKER_VALUE)
@@ -97,8 +102,8 @@ fn marker_is_current(marker: &Path) -> bool {
 /// Write the embedded mdBook source tree under `dest` and return its path.
 /// With `force = false` existing files are NEVER overwritten — belt-and-braces
 /// alongside the seed marker, so operator edits always win (T-10.1-15). With
-/// `force = true` every file is overwritten: that is the marker-bump re-seed
-/// path, where replacing first-party docs content is the point (D-03).
+/// `force = true` every file is overwritten; since marker "3" no seed path
+/// uses it — the marker-bump pass only adds missing pages (see `seed_tree`).
 /// `book.toml` always gets the seed-time preprocessor command rewrite (D-05).
 pub fn write_source_tree(dest: &Path, force: bool) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dest.join("src"))?;
@@ -117,34 +122,57 @@ pub fn write_source_tree(dest: &Path, force: bool) -> anyhow::Result<PathBuf> {
     Ok(dest.to_path_buf())
 }
 
-/// Re-seed half of a marker bump: force-write the embedded tree, then delete
-/// the stale compiled `book/`. `sources.rs::build` has a Native
-/// skip-when-compiled fast path (early return when `book/index.html` exists),
-/// so without this delete a re-seed would serve the OLD rendered book and
-/// never run the new preprocessor (D-05).
-fn reseed_source_tree(dest: &Path) -> anyhow::Result<PathBuf> {
-    let src = write_source_tree(dest, true)?;
-    let _ = std::fs::remove_dir_all(src.join("book"));
-    Ok(src)
-}
-
-/// Decide and run the tree write for a seed pass (marker already known not
-/// to be current). The decision is made by TREE STATE, not marker presence
-/// (20-R2): a tree already on disk with a non-current marker — stale OR
-/// missing (crashed first boot: tree written, build failed before the
-/// marker write) — forces the re-seed, so stale pages can never be baked
-/// by the marker write that follows a successful build. Only a genuinely
-/// absent tree takes the plain first-boot write.
-fn seed_tree(src_dir: &Path) -> anyhow::Result<PathBuf> {
-    if src_dir.join("book.toml").exists() {
-        reseed_source_tree(src_dir)
-    } else {
-        write_source_tree(src_dir, false)
+/// Create `path` with `body` only when it does not exist yet — no-replace
+/// write with O_EXCL semantics (`create_new`): an existing file is never
+/// truncated or overwritten, so operator edits always win. The parent
+/// directory is created as needed. Returns Ok(false) when the file already
+/// existed (including a race lost to another writer).
+fn write_new_file(path: &Path, body: &[u8]) -> anyhow::Result<bool> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(body)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
-/// Seed the global docs vault on first boot, or re-seed it once when the
-/// marker holds a stale version (D-03). Returns whether this boot actually
+/// Decide and run the tree write for a seed pass (marker already known not
+/// to be current). Non-destructive since marker "3": a tree already on disk
+/// with a non-current marker — stale OR missing (crashed first boot: tree
+/// written, build failed before the marker write) — only gains the embedded
+/// pages that are ABSENT, each written no-replace (O_EXCL) with its parent
+/// directory created as needed. Existing files are NEVER modified and the
+/// compiled `book/` is NEVER deleted. Only a genuinely absent tree (no
+/// `book.toml`) takes the plain first-boot write.
+fn seed_tree(src_dir: &Path) -> anyhow::Result<PathBuf> {
+    if !src_dir.join("book.toml").exists() {
+        return write_source_tree(src_dir, false);
+    }
+    for (rel, content) in pages() {
+        let path = src_dir.join(rel);
+        let body = if rel == "book.toml" {
+            std::borrow::Cow::Owned(seeded_book_toml(content))
+        } else {
+            std::borrow::Cow::Borrowed(content)
+        };
+        write_new_file(&path, body.as_bytes())?;
+    }
+    Ok(src_dir.to_path_buf())
+}
+
+/// Seed the global docs vault on first boot, or run a non-destructive
+/// catch-up pass once when the marker holds a stale version (missing pages
+/// added only). Returns whether this boot actually
 /// seeded (false = marker already current, nothing touched).
 /// Any failure (mdbook missing, build error) is returned as `Err` — the
 /// caller in `main.rs` only warns; boot never aborts (T-10.1-16).
@@ -192,6 +220,7 @@ mod tests {
         assert!(src.join("src/SUMMARY.md").is_file(), "SUMMARY.md missing");
         for page in [
             "quickstart.md",
+            "current-features.md",
             "config-reference.md",
             "webdav.md",
             "mcp.md",
@@ -218,7 +247,7 @@ mod tests {
             .iter()
             .filter(|(rel, _)| rel.starts_with("src/") && *rel != "src/SUMMARY.md")
             .collect();
-        assert_eq!(content_pages.len(), 6, "six content pages expected");
+        assert_eq!(content_pages.len(), 7, "seven content pages expected");
         for (rel, content) in content_pages {
             assert!(
                 content.starts_with("---\n"),
@@ -235,9 +264,16 @@ mod tests {
                 fm.contains("by: process:morinet-docs"),
                 "{rel} must stamp generated.by process:morinet-docs"
             );
+            // current-features.md ships with its own real generation date;
+            // the six original pages keep the fixed 2026-11-19 timestamp.
+            let expected_at = if *rel == "src/current-features.md" {
+                "at: '2026-12-28T00:00:00Z'"
+            } else {
+                "at: '2026-11-19T00:00:00Z'"
+            };
             assert!(
-                fm.contains("at: '2026-11-19T00:00:00Z'"),
-                "{rel} must carry the fixed generated.at timestamp"
+                fm.contains(expected_at),
+                "{rel} must carry its expected generated.at timestamp"
             );
             // Honesty rule (D-01): never emit trust claims.
             for trust in ["verified:", "status:", "stale_after:"] {
@@ -298,10 +334,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// D-03: a marker holding the OLD value ("1") must NOT short-circuit the
-    /// seed — the forced re-seed overwrites operator edits with the embedded
-    /// pages and deletes the stale compiled book/ (the Native build has a
-    /// skip-when-compiled fast path, so a stale book would be served).
+    /// An old marker must trigger an update without erasing operator edits.
     #[test]
     fn stale_marker_triggers_reseed() {
         let dir = temp_dir_for("stale_marker_triggers_reseed");
@@ -319,16 +352,11 @@ mod tests {
         std::fs::create_dir_all(src.join("book")).unwrap();
         std::fs::write(src.join("book/index.html"), b"stale render").unwrap();
 
-        reseed_source_tree(&dir).unwrap();
+        seed_tree(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&qs).unwrap(), "operator edit\n");
         assert!(
-            std::fs::read_to_string(&qs)
-                .unwrap()
-                .contains("type: Guide"),
-            "forced re-seed must restore the embedded page over the edit"
-        );
-        assert!(
-            !src.join("book/index.html").exists(),
-            "re-seed must delete the stale compiled book before rebuilding"
+            src.join("book/index.html").exists(),
+            "catch-up must never delete the compiled book"
         );
 
         // A marker holding the current value short-circuits.
@@ -337,12 +365,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 20-R2 regression: marker MISSING + tree already present (crashed
-    /// first boot: tree written, build failed before the marker write at
-    /// line ~148) must take the forced re-seed path. The old marker-based
-    /// branch treated this as first boot, ran the non-forcing write, built
-    /// the stale tree, then stamped the marker "current" — baking stale
-    /// v1 pages forever and skipping the D-03 re-seed.
+    /// Retry after a missing marker must not erase a pre-existing page.
     #[test]
     fn missing_marker_with_existing_tree_forces_reseed() {
         let dir = temp_dir_for("missing_marker_reseed");
@@ -359,15 +382,10 @@ mod tests {
         std::fs::write(src.join("book/index.html"), b"stale render").unwrap();
 
         seed_tree(&src).unwrap();
+        assert_eq!(std::fs::read_to_string(&qs).unwrap(), "stale v1 page\n");
         assert!(
-            std::fs::read_to_string(&qs)
-                .unwrap()
-                .contains("type: Guide"),
-            "missing marker + existing tree must force the re-seed"
-        );
-        assert!(
-            !src.join("book/index.html").exists(),
-            "forced re-seed must delete the stale compiled book"
+            src.join("book/index.html").exists(),
+            "catch-up must never delete the compiled book"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -453,6 +471,67 @@ mod tests {
             again.iter().filter(|v| v.vault.slug == DOCS_SLUG).count(),
             1,
             "exactly one docs vault row after a second boot"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Spec for the next non-destructive evolution (RED until implemented):
+    /// a seed pass must never overwrite operator edits — a page replaced by
+    /// the operator stays byte-for-byte after `seed_tree` runs on the tree.
+    #[test]
+    fn seed_tree_preserves_operator_quickstart_edit() {
+        let dir = temp_dir_for("seed_tree_preserves_operator_quickstart_edit");
+        let src = write_source_tree(&dir, false).unwrap();
+
+        // Operator replaces a page with their own content.
+        let qs = src.join("src/quickstart.md");
+        std::fs::write(&qs, "# Operator quickstart\n\noperator content\n").unwrap();
+
+        seed_tree(&src).unwrap();
+        assert!(
+            std::fs::read_to_string(&qs)
+                .unwrap()
+                .contains("operator content"),
+            "seed_tree must preserve operator-edited pages (non-destructive evolution)"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Spec for the next non-destructive evolution (RED until implemented):
+    /// the seeded tree must include the current-features page.
+    #[test]
+    fn seed_tree_lands_current_features_page() {
+        let dir = temp_dir_for("seed_tree_lands_current_features_page");
+        let src = write_source_tree(&dir, false).unwrap();
+
+        seed_tree(&src).unwrap();
+        assert!(
+            src.join("src/current-features.md").is_file(),
+            "seeded tree must contain src/current-features.md"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn seed_tree_preserves_custom_summary_and_adds_page_once() {
+        let dir = temp_dir_for("seed_tree_preserves_custom_summary_and_adds_page_once");
+        let src = write_source_tree(&dir, false).unwrap();
+        let summary = src.join("src/SUMMARY.md");
+        let custom = "# Summary\n\n* [My quickstart](quickstart.md)\n";
+        std::fs::write(&summary, custom).unwrap();
+        seed_tree(&src).unwrap();
+        seed_tree(&src).unwrap();
+        // Conservative policy: a customized SUMMARY is preserved byte-for-byte;
+        // the new page lands on disk but no link is auto-inserted (the
+        // operator keeps navigation control — see the safe-update todo).
+        let updated = std::fs::read_to_string(&summary).unwrap();
+        assert_eq!(
+            updated, custom,
+            "customized SUMMARY must stay byte-for-byte identical"
+        );
+        assert!(
+            src.join("src/current-features.md").is_file(),
+            "the missing page must still land on disk"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
