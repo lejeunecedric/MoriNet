@@ -49,6 +49,7 @@ rpassword = "7"
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+pulldown-cmark = { version = "=0.13.4", default-features = false }
 
 [dev-dependencies]
 pretty_assertions = "1.4"

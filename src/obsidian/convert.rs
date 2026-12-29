@@ -371,6 +371,131 @@ mod tests {
         assert!(!stale.exists(), "build dir is regenerated from scratch");
     }
 
+    /// Issue 14: on the real site, `[log.md](/log.md)` in README.md comes out
+    /// of mdBook as `href="/log.html"`, which escapes the vault mounted under
+    /// /vault/b3wiki/. A root-absolute link targeting a real root file must be
+    /// rewritten relative to the importing page; external URLs, inline code and
+    /// fences stay byte-identical, and the source vault is never modified.
+    #[test]
+    fn convert_root_absolute_md_link_becomes_relative() {
+        let dir = wiki("root-absolute-md");
+        let write = |rel: &str, content: &str| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, content).unwrap();
+        };
+        write(
+            "README.md",
+            "Full history: [log.md](/log.md).\n\nExternal: [site](https://example.com/log.md).\n\nInline code: `/log.md` stays.\n\n```\n[history](/log.md)\n```\n",
+        );
+        write("log.md", "---\ntitle: Log\n---\n\n# Log\n");
+        write(
+            "concepts/a.md",
+            "---\ntitle: Concept A\n---\n\n[history](/log.md)\n",
+        );
+
+        let report = convert(&dir, "Test Wiki").expect("convert");
+        let build = &report.build_dir;
+        assert!(
+            build.join("src/log.md").is_file(),
+            "link target is mirrored"
+        );
+
+        // Root-absolute link to a real root file becomes page-relative.
+        let readme = read(build, "src/README.md");
+        assert!(
+            readme.contains("[log.md](log.md)"),
+            "README.md: /log.md must become log.md, got:\n{readme}"
+        );
+        assert!(
+            !readme.contains("[log.md](/log.md)"),
+            "README.md: root-absolute href must not survive:\n{readme}"
+        );
+        let a = read(build, "src/concepts/a.md");
+        assert!(
+            a.contains("[history](../log.md)"),
+            "concepts/a.md: /log.md must become ../log.md, got:\n{a}"
+        );
+        assert!(
+            !a.contains("](/log.md)"),
+            "concepts/a.md: root-absolute href must not survive:\n{a}"
+        );
+
+        // Protected contexts stay byte-identical.
+        assert!(
+            readme.contains("[site](https://example.com/log.md)"),
+            "external https link unchanged:\n{readme}"
+        );
+        assert!(
+            readme.contains("`/log.md`"),
+            "inline code unchanged:\n{readme}"
+        );
+        assert!(
+            readme.contains("[history](/log.md)"),
+            "fenced code unchanged:\n{readme}"
+        );
+
+        // Source vault never modified (AD-14).
+        assert!(read(&dir, "README.md").contains("[log.md](/log.md)"));
+        assert!(read(&dir, "concepts/a.md").contains("[history](/log.md)"));
+    }
+
+    /// Issue 14, HTML oracle: after a real `mdbook build`, the rewritten
+    /// root-absolute link must come out as a relative `href` in the generated
+    /// HTML — `log.html` from the root index, `../log.html` from a nested
+    /// page — never `href="/log.html"` which escapes the mounted vault.
+    /// Fails explicitly when mdbook is absent (no skip).
+    #[test]
+    fn convert_root_link_builds_correct_mdbook_html() {
+        let dir = wiki("root-html-oracle");
+        let write = |rel: &str, content: &str| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, content).unwrap();
+        };
+        let index_src = "<p><img src=\"x.png\"></p>\n\nFull history: [log.md](/log.md).\n";
+        write("index.md", index_src);
+        write("log.md", "---\ntitle: Log\n---\n\n# Log\n");
+        write("concepts/a.md", "[history](/log.md)\n");
+
+        let report = convert(&dir, "Test Wiki").expect("convert");
+        let build = &report.build_dir;
+
+        let out = std::process::Command::new("mdbook")
+            .arg("build")
+            .current_dir(build)
+            .output()
+            .unwrap_or_else(|e| panic!("mdbook must be in PATH to run this test: {e}"));
+        assert!(
+            out.status.success(),
+            "mdbook build failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let index_html = read(build, "book/index.html");
+        assert!(
+            index_html.contains("href=\"log.html\""),
+            "index.html must link log.html relatively, got:\n{index_html}"
+        );
+        assert!(
+            !index_html.contains("href=\"/log.html\""),
+            "index.html must not keep the root-absolute href:\n{index_html}"
+        );
+        let a_html = read(build, "book/concepts/a.html");
+        assert!(
+            a_html.contains("href=\"../log.html\""),
+            "concepts/a.html must link ../log.html, got:\n{a_html}"
+        );
+        assert!(
+            !a_html.contains("href=\"/log.html\""),
+            "concepts/a.html must not keep the root-absolute href:\n{a_html}"
+        );
+
+        // Source vault never modified (AD-14).
+        assert_eq!(read(&dir, "index.md"), index_src);
+    }
+
     fn copy_tree(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
         for entry in fs::read_dir(from).unwrap() {

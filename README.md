@@ -103,6 +103,23 @@ cargo install --git https://github.com/lejeunecedric/MoriNet morinet
 
 (Note: this builds the current `main`, not necessarily the latest release. MoriNet is not published on crates.io.)
 
+### Developer quality gate
+
+`scripts/check.sh` requires Rust, mdBook, Python 3.12 or newer, Node.js 22 or
+newer, and the OKF validators. To install the validator versions used by the
+project into local, separate directories:
+
+```bash
+python3 -m venv .venv-okf
+.venv-okf/bin/pip install 'okflint==0.5.1'
+npm install --prefix .tools-okf 'okforest@0.14.0'
+PATH="$PWD/.venv-okf/bin:$PWD/.tools-okf/node_modules/.bin:$PATH" bash scripts/check.sh
+```
+
+The gate fails if either validator is missing or reports errors or warnings;
+it also runs regression tests for the validator gate itself. These tools
+validate the built-in documentation, not arbitrary user vaults.
+
 ## Quick start
 
 ```bash

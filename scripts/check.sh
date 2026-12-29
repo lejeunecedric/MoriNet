@@ -13,7 +13,10 @@ cargo clippy --all-targets -- -D warnings
 echo "==> tests"
 cargo test
 
-echo "==> OKF external validators (optional)"
+echo "==> OKF gate regression tests"
+python3 scripts/test_check_okf.py
+
+echo "==> OKF external validators (required)"
 bash scripts/check-okf.sh
 
 echo "==> release build"
