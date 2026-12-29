@@ -32,6 +32,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
+      - name: Safety gate
+        run: |
+          echo "::error::Automated deployment is disabled until safety controls are verified."
+          exit 1
+
       # `secrets` is not a valid named-value in a step-level `if:` (GitHub
       # rejects the workflow at parse time with HTTP 422). Env vars are.
       # A published release must always land on the server: a missing secret
