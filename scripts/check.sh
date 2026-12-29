@@ -16,6 +16,10 @@ cargo test
 echo "==> OKF gate regression tests"
 python3 scripts/test_check_okf.py
 
+echo "==> release and deploy safety regression tests"
+python3 scripts/test_release_gate.py
+python3 scripts/test-deploy-gate.py
+
 echo "==> OKF external validators (required)"
 bash scripts/check-okf.sh
 

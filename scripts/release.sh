@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Local release — replaces the retired GitHub release.yml / cargo-dist
-# (2026-10-25). Builds HERE, publishes a GitHub release whose assets use the
-# SAME names the deploy workflow expects (morinet-<target>.tar.xz + .sha256),
-# so deploy.yml keeps working untouched (release:published trigger).
+# Local release — builds here and publishes a GitHub release. Automated
+# deployment remains disabled until its safety controls are verified.
 #
 # Usage: scripts/release.sh v0.1.21
 # Env:   GITHUB_TOKEN  (fine-grained, contents:write on this repo)
@@ -18,14 +16,27 @@ TARGET="x86_64-unknown-linux-gnu"
 
 git diff --quiet && git diff --cached --quiet || { echo "working tree must be clean"; exit 1; }
 
-echo "==> quality gate"
-scripts/check.sh
+# A fresh, private target prevents packaging a stale same-version executable.
+# Setting this also overrides any inherited CARGO_TARGET_DIR.
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+export CARGO_TARGET_DIR="$BUILD_DIR"
+HOST="$(rustc -vV | python3 -c 'import sys; print(next((s.split(": ",1)[1].strip() for s in sys.stdin if s.startswith("host: ")), ""))')"
+[[ "$HOST" == "$TARGET" ]] || { echo "unsupported build host: $HOST (expected $TARGET)"; exit 1; }
 
 echo "==> bump version to $VERSION"
 sed -i "s/^version = \"[0-9.]*\"/version = \"$VERSION\"/" Cargo.toml
 # The lib.rs guard test hard-codes the version — bump it in the SAME commit.
 sed -i "s/assert_eq!(version(), \"[0-9.]*\")/assert_eq!(version(), \"$VERSION\")/" src/lib.rs
 cargo check -q            # refresh Cargo.lock
+
+echo "==> quality gate"
+scripts/check.sh
+
+# Fail-closed: the built binary must report exactly the version being released.
+BIN_VERSION="$("$CARGO_TARGET_DIR/release/morinet" --version)"
+[[ "$BIN_VERSION" == "morinet $VERSION" ]] || { echo "version mismatch: binary reports '$BIN_VERSION', expected 'morinet $VERSION'"; exit 1; }
+
 git add Cargo.toml Cargo.lock src/lib.rs
 git diff --cached --quiet || git commit -m "release $TAG"
 git tag "$TAG"
@@ -35,7 +46,7 @@ echo "==> package the release binary"
 STAGE="$(mktemp -d)"
 DIR="morinet-$TARGET"
 mkdir -p "$STAGE/$DIR"
-cp "target/release/morinet" "$STAGE/$DIR/"
+cp "$CARGO_TARGET_DIR/release/morinet" "$STAGE/$DIR/"
 cp LICENSE "$STAGE/$DIR/" 2>/dev/null || true
 # --strip-components=1 on the deploy side expects the target-named wrapper dir.
 tar cJf "$STAGE/$DIR.tar.xz" -C "$STAGE" "$DIR"
@@ -63,4 +74,4 @@ curl -fsSL -X PATCH "$API/releases/$REL_ID" \
   -d '{"draft":false}' > /dev/null
 
 rm -rf "$STAGE"
-echo "released $TAG — deploy.yml (release:published) takes it from here"
+echo "released $TAG — automated deployment remains disabled; no deployment verified"
