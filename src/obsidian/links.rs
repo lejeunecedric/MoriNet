@@ -10,6 +10,11 @@
 //!   never a link, never a 404.
 //! - Rewriting is code-fence aware: ```` ``` ```` blocks, inline code spans and
 //!   HTML comments are never touched (real `raw/` pages contain literal `[[…]]`).
+//! - Root-absolute inline markdown links `[label](/path.md)` that target
+//!   EXACTLY an existing `.md` file of the index are made relative too
+//!   (issue #14); external/protocol-relative URLs, missing files, non-`.md`
+//!   assets, images, escaped brackets, reference-style links and ambiguous
+//!   forms are left verbatim.
 //!
 //! Links are emitted relative to the page that contains them, so mdBook's own
 //! relative-`.md` → `.html` rewriting honours them — the generated SUMMARY.md
@@ -17,6 +22,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+
+mod root_links;
 
 /// The set of `.md`/asset files a vault contains, addressed Obsidian-style.
 #[derive(Debug, Clone, Default)]
@@ -146,6 +153,8 @@ pub fn rel_link(from_page: &str, target: &str) -> String {
 /// Line-based scanner: ``` and ~~~ fences, inline code spans and HTML comments
 /// are copied verbatim — literal `[[…]]` inside them is content, not a link.
 pub fn rewrite(from_page: &str, body: &str, index: &VaultIndex) -> String {
+    let rewritten_body = root_links::rewrite_root_links(from_page, body, index);
+    let body = rewritten_body.as_str();
     let mut out = String::with_capacity(body.len());
     let mut pos = 0usize;
     for (start, end) in scan_fragments(body) {
@@ -225,7 +234,6 @@ fn rewrite_line(line: &str, from_page: &str, index: &VaultIndex) -> String {
         out.push_str(&rest[..n]);
         rest = &rest[n..];
         if rest.starts_with('`') {
-            // Inline code span: copy through the matching backtick run.
             let run = rest.chars().take_while(|c| *c == '`').count();
             let open = &rest[..run];
             match rest[run..].find(open) {
@@ -243,15 +251,12 @@ fn rewrite_line(line: &str, from_page: &str, index: &VaultIndex) -> String {
             let end = rest.find("-->").map(|e| e + 3).unwrap_or(rest.len());
             out.push_str(&rest[..end]);
             rest = &rest[end..];
-        } else {
-            // A wikilink; `!` glued in front (already emitted) = embed.
+        } else if let Some(inner_rest) = rest.strip_prefix("[[") {
             let embed = out.ends_with('!');
             if embed {
                 out.pop();
             }
-            let inner_rest = &rest[2..];
             let Some(end) = inner_rest.find("]]") else {
-                // Unterminated `[[` at end of line: emit verbatim, stop.
                 out.push_str(if embed { "![[" } else { "[[" });
                 out.push_str(inner_rest);
                 break;
@@ -262,6 +267,112 @@ fn rewrite_line(line: &str, from_page: &str, index: &VaultIndex) -> String {
         }
     }
     out
+}
+
+/// Attempt to rewrite a root-absolute inline markdown link
+/// (`[label](/path.md)`) sitting at the start of `rest` (`rest[0]` is a
+/// single `[`, not `[[`).
+///
+/// Returns the replacement text and the byte length consumed from `rest`.
+/// Returns None for anything ambiguous or out of scope — the caller then
+/// emits the `[` verbatim and resumes the normal scan one byte later, so
+/// those regions stay byte-identical to the pre-existing contract.
+///
+/// On success the replacement keeps the label, an optional quoted title and
+/// any `#anchor`/`?query` suffix verbatim; only the path is made relative via
+/// [`rel_link`]. The consumed region is guaranteed to contain no other
+/// scanner marker (no backtick, `<`, or `[` beyond the opening one), so
+/// [`collect_line_wikilinks`] can never drift from this scan.
+fn rewrite_root_link(
+    rest: &str,
+    prev: Option<char>,
+    from_page: &str,
+    index: &VaultIndex,
+) -> Option<(String, usize)> {
+    // Escaped `\[` or image `![`: not a plain inline link.
+    if matches!(prev, Some('\\') | Some('!')) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'[') || bytes.get(1) == Some(&b'[') {
+        return None;
+    }
+    // Label: up to the first `]`; nested brackets, escapes, code spans or
+    // comment openers inside the label are ambiguous → leave verbatim.
+    // (Byte loop: only ASCII bytes are matched, multi-byte UTF-8 passes
+    // through and every slice below lands on an ASCII boundary.)
+    let mut i = 1usize;
+    loop {
+        match *bytes.get(i)? {
+            b']' => break,
+            b'[' | b'\\' | b'`' | b'<' => return None,
+            _ => i += 1,
+        }
+    }
+    let label_end = i;
+    // `]` must be followed immediately by `(` (a space means reference-style).
+    if bytes.get(label_end + 1) != Some(&b'(') {
+        return None;
+    }
+    let dest_start = label_end + 2;
+    // Destination: up to the closing `)`; structural characters inside
+    // (parens, angles, brackets, backticks, backslashes) are ambiguous.
+    let mut j = dest_start;
+    loop {
+        match *bytes.get(j)? {
+            b')' => break,
+            b'(' | b'<' | b'>' | b'`' | b'[' | b']' | b'\\' => return None,
+            _ => j += 1,
+        }
+    }
+    let close = j;
+    let raw = &rest[dest_start..close];
+    // Optional title: `<url> <title>` with a cleanly quoted title; the
+    // original spacing is preserved in the rewrite.
+    let (url, title) = match raw.find(char::is_whitespace) {
+        Some(w) => {
+            let t = raw[w..].trim_start();
+            let quoted = t.len() >= 2
+                && ((t.starts_with('"') && t.ends_with('"') && !t[1..t.len() - 1].contains('"'))
+                    || (t.starts_with('\'')
+                        && t.ends_with('\'')
+                        && !t[1..t.len() - 1].contains('\'')));
+            if !quoted {
+                return None;
+            }
+            (&raw[..w], &raw[w..])
+        }
+        None => (raw, ""),
+    };
+    // Root-absolute but not protocol-relative (`//host/…`), no quotes.
+    if !url.starts_with('/') || url.starts_with("//") || url.contains(['"', '\'']) {
+        return None;
+    }
+    // Split off a `#anchor`/`?query` suffix, preserved verbatim.
+    let root = &url[1..];
+    let (path, suffix) = match root.find(['#', '?']) {
+        Some(k) => (&root[..k], &root[k..]),
+        None => (root, ""),
+    };
+    // Only an EXACT existing `.md` file of the vault is rewritten.
+    if !path.ends_with(".md") || !index.files.iter().any(|f| f == path) {
+        return None;
+    }
+    let mut replacement = String::with_capacity(rest.len());
+    replacement.push_str(&rest[..dest_start]);
+    // A first segment containing `:` (e.g. `a:b.md`) would be interpreted as
+    // a URI scheme by renderers; prefix `./` unless it already starts with a
+    // dot (`..` from `rel_link` depth, or an explicit `.`-segment).
+    let rel = rel_link(from_page, path);
+    let first_segment = rel.split('/').next().unwrap_or("");
+    if first_segment.contains(':') && !first_segment.starts_with('.') {
+        replacement.push_str("./");
+    }
+    replacement.push_str(&rel);
+    replacement.push_str(suffix);
+    replacement.push_str(title);
+    replacement.push(')');
+    Some((replacement, close + 1))
 }
 
 /// Phase 22 (OPS-02): collect the raw inner text of every `[[...]]`
@@ -668,5 +779,221 @@ mod tests {
         // fence is collected, one right after an opening fence is not.
         let body = "```\n[[in]]\n```\n[[out]]\n`[[code]]`\n[[end]]\n";
         assert_eq!(extract_wikilinks(body), vec!["out", "end"]);
+    }
+
+    // ---- Issue #14 hardening (revue) : root-absolute links in non-prose
+    // contexts must stay byte-identical. These cases were identified by
+    // review and are expected to FAIL against the current implementation
+    // (RED) — the coordinator runs them on z2mini.
+
+    #[test]
+    fn root_link_in_indented_code_is_left_verbatim() {
+        // 4-space indent = an indented code block in markdown.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "    [x](/log.md)";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_inside_html_code_tag_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "<code>[x](/log.md)</code>";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_inside_html_attribute_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "<a title=\"[x](/log.md)\">";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_nested_in_external_url_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "[outer](https://example.com/[x](/log.md))";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_inside_image_label_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "![outer [x](/log.md)](/img.png)";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_in_inline_code_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "`[x](/log.md)`";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_in_code_fence_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "```\n[x](/log.md)\n```\n";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_in_html_comment_is_left_verbatim() {
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "<!-- [x](/log.md) -->";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_in_multiline_html_document_is_left_verbatim() {
+        // Any `<` in the document disables root rewriting for the WHOLE
+        // document (HTML may span several lines) — deliberately conservative.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "<div>\n[x](/log.md)\n</div>\n";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+        // Wikilinks in the same document are still rewritten as before.
+        let mixed = "<div>\nSee [[log]] here.\n[x](/log.md)\n</div>\n";
+        let out = rewrite("dir/page.md", mixed, &index);
+        assert_eq!(
+            out,
+            "<div>\nSee [log](../log.md) here.\n[x](/log.md)\n</div>\n"
+        );
+    }
+
+    #[test]
+    fn root_link_quoted_indented_code() {
+        // A blockquote line `>     …` is an indented code block inside a
+        // quote — the 4-space check misses it because the line starts
+        // with `>`, not spaces.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = ">     [x](/log.md)";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_quoted_fence() {
+        // A fenced code block inside a blockquote: each line starts with
+        // `> ` so the fence detector (which trims leading whitespace but
+        // not the `>` marker) never sees the ``` opener.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "> ```md\n> [x](/log.md)\n> ```";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_multiline_inline_code() {
+        // An inline code span delimited by backticks can span several
+        // lines; the line-based scanner treats each line independently
+        // and rewrites the middle line.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "`exemple\n[x](/log.md)\nfin`";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_mismatched_fence_verbatim() {
+        // A ~~~ line does NOT close a ``` fence (CommonMark: the closing
+        // fence must repeat the same marker), so the link stays inside
+        // the fenced block and must remain verbatim.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "```\n~~~\n[x](/log.md)\n```\n";
+        assert_eq!(rewrite("dir/page.md", input, &index), input);
+    }
+
+    #[test]
+    fn root_link_nested_tick_run_verbatim() {
+        // A code span opened by a single backtick is closed only by a run
+        // of the SAME length: the inner ``` run does not close it, so the
+        // link sits inside inline code and must remain verbatim.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "` ``` [x](/log.md)`";
+        assert_eq!(rewrite("dir/page.md", input, &index), input);
+    }
+
+    #[test]
+    fn root_link_prose_survives_html_and_blockquote_elsewhere() {
+        // A real README mixes a prose root-absolute link with an HTML block
+        // and a blockquote. The current whole-document guard (`<` or a `>`
+        // line anywhere) disables root rewriting entirely, so the prose
+        // link stays root-absolute — this test is RED until the guard is
+        // narrowed. Expected contract: only the prose link is made
+        // relative; the HTML block and the blockquote stay byte-identical.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = concat!(
+            "Full history: [log.md](/log.md).\n",
+            "\n",
+            "<div>\n",
+            "[x](/log.md)\n",
+            "</div>\n",
+            "\n",
+            "> citation",
+        );
+        let expected = concat!(
+            "Full history: [log.md](../log.md).\n",
+            "\n",
+            "<div>\n",
+            "[x](/log.md)\n",
+            "</div>\n",
+            "\n",
+            "> citation",
+        );
+        assert_eq!(rewrite("dir/page.md", input, &index), expected);
+    }
+
+    #[test]
+    fn root_link_after_closed_inline_html() {
+        // Structure vérifiée du README réel, synthétique (aucune donnée
+        // réelle) : un bloc HTML inline DÉJÀ FERMÉ sur sa ligne (`<p>…</p>`)
+        // suivi d'une ligne de prose avec un lien root-absolute. Le HTML
+        // fermé ne doit pas désactiver la réécriture de la prose qui suit :
+        // seul le lien de prose devient relatif, le HTML reste byte-identical.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = concat!(
+            "<p><img src=\"x.png\"></p>\n",
+            "\n",
+            "Full history: [log.md](/log.md).\n",
+        );
+        let expected = concat!(
+            "<p><img src=\"x.png\"></p>\n",
+            "\n",
+            "Full history: [log.md](../log.md).\n",
+        );
+        assert_eq!(rewrite("dir/page.md", input, &index), expected);
+    }
+
+    #[test]
+    fn root_link_inside_html_block_with_blank_lines() {
+        // An HTML block whose content is separated by blank lines: the
+        // link sits inside the block and must stay byte-identical, exactly
+        // like the no-blank-line variant above.
+        let index = idx(&["dir/page.md", "log.md"]);
+        let input = "<div>\n\n[x](/log.md)\n\n</div>\n";
+        let out = rewrite("dir/page.md", input, &index);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn root_link_uri_scheme_not_created() {
+        // A target whose name contains `:` (e.g. `a:b.md`) must never be
+        // rewritten into a bare relative form: markdown parsers would read
+        // `a:` as a URI scheme. Keeping the absolute form or prefixing
+        // `./` are both acceptable — `](a:b.md)` is not.
+        let index = idx(&["index.md", "a:b.md"]);
+        let out = rewrite("index.md", "[x](/a:b.md)", &index);
+        assert!(
+            !out.contains("](a:b.md)"),
+            "relative rewrite must not create a URI-scheme link: {out}"
+        );
     }
 }
